@@ -7,6 +7,14 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.frito.music.data.network.yt.YouTubeRepository
+import com.frito.music.data.repository.CustomNamesManager
+import com.frito.music.data.repository.FavoriteArtistsManager
+import com.frito.music.data.repository.HiddenItemsManager
+import com.frito.music.data.repository.MigratedPlaylistsManager
+import com.frito.music.data.repository.RecapManager
+import com.frito.music.data.repository.StreamHistoryManager
+import com.frito.music.data.repository.SubscriptionsManager
+import com.frito.music.data.repository.YouTubeLoginManager
 import com.frito.music.downloader.OnlineMusicDownloadWorker
 import com.frito.music.utils.potoken.PoTokenGenerator
 
@@ -14,7 +22,15 @@ class FritoMusicApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         PoTokenGenerator.init(this)
-        com.frito.music.data.repository.MigratedPlaylistsManager.init(this)
+        YouTubeLoginManager.init(this)
+        YouTubeLoginManager.loadLoginToYouTube()
+        FavoriteArtistsManager.init(this)
+        SubscriptionsManager.init(this)
+        StreamHistoryManager.init(this)
+        HiddenItemsManager.init(this)
+        CustomNamesManager.init(this)
+        RecapManager.init(this)
+        MigratedPlaylistsManager.init(this)
         // Carga el último cliente de stream exitoso (arranque rápido de la 1ª canción)
         YouTubeRepository.init(this)
         OnlineMusicDownloadWorker.createNotificationChannels(this)

@@ -13,6 +13,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+sealed class SelectedHomeTarget {
+    data class Folder(val folder: FolderNode) : SelectedHomeTarget()
+    data class Audio(val audio: AudioFile) : SelectedHomeTarget()
+}
+
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val scanner = MediaScanner(application)
 
@@ -43,6 +48,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _requestDeleteMultipleEvent = MutableStateFlow(false)
     val requestDeleteMultipleEvent: StateFlow<Boolean> = _requestDeleteMultipleEvent.asStateFlow()
 
+    private val _requestRenameEvent = MutableStateFlow(false)
+    val requestRenameEvent: StateFlow<Boolean> = _requestRenameEvent.asStateFlow()
+
     fun enterSelectionMode(folderPath: String? = null, audioPath: String? = null) {
         _selectedFolderPaths.value = if (folderPath != null) setOf(folderPath) else emptySet()
         _selectedAudioPaths.value = if (audioPath != null) setOf(audioPath) else emptySet()
@@ -54,6 +62,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _selectedFolderPaths.value = emptySet()
         _selectedAudioPaths.value = emptySet()
         _requestDeleteMultipleEvent.value = false
+        _requestRenameEvent.value = false
     }
 
     fun toggleFolder(path: String) {
@@ -86,18 +95,53 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _requestDeleteMultipleEvent.value = false
     }
 
-    fun hideSelected() {
+    fun requestRenameSelected() {
+        if (_selectedFolderPaths.value.size + _selectedAudioPaths.value.size == 1) {
+            _requestRenameEvent.value = true
+        }
+    }
+
+    fun resetRenameEvent() {
+        _requestRenameEvent.value = false
+    }
+
+    fun getSingleSelectedItem(): SelectedHomeTarget? {
         val folders = _selectedFolderPaths.value
         val audios = _selectedAudioPaths.value
-        val node = _currentNode.value
+        if (folders.size + audios.size != 1) return null
 
-        val foldersToHide = node?.subfolders?.values
-            ?.filter { folders.contains(it.path) }
-            ?.map { Triple(it.path, it.name, it.realPath) } ?: emptyList()
+        val folderPath = folders.firstOrNull()
+        if (folderPath != null) {
+            val root = _rootNode.value ?: return null
+            val node = findNodeByPath(root, folderPath) ?: return null
+            return SelectedHomeTarget.Folder(node)
+        }
 
-        val audiosToHide = node?.audios
-            ?.filter { audios.contains(it.path) }
-            ?.map { Pair(it.path, it.title) } ?: emptyList()
+        val audioPath = audios.firstOrNull() ?: return null
+        val audio = _allAudios.value.firstOrNull { it.path == audioPath } ?: return null
+        return SelectedHomeTarget.Audio(audio)
+    }
+
+    fun getSelectedFoldersAndAudios(): Pair<List<FolderNode>, List<AudioFile>> {
+        val root = _rootNode.value
+        val folders = if (root != null) {
+            _selectedFolderPaths.value.mapNotNull { findNodeByPath(root, it) }
+        } else {
+            emptyList()
+        }
+        val selectedAudioSet = _selectedAudioPaths.value
+        val audios = if (selectedAudioSet.isNotEmpty()) {
+            _allAudios.value.filter { selectedAudioSet.contains(it.path) }
+        } else {
+            emptyList()
+        }
+        return Pair(folders, audios)
+    }
+
+    fun hideSelected() {
+        val (foldersToHideNodes, audiosToHideList) = getSelectedFoldersAndAudios()
+        val foldersToHide = foldersToHideNodes.map { Triple(it.path, it.name, it.realPath) }
+        val audiosToHide = audiosToHideList.map { Pair(it.path, it.title) }
 
         com.frito.music.data.repository.HiddenItemsManager.hideMultiple(foldersToHide, audiosToHide)
         exitSelectionMode()
@@ -111,6 +155,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val selectedPaths = _selectedAudioPaths.value
         val selectedFolders = _selectedFolderPaths.value
         val all = _allAudios.value
+        val root = _rootNode.value
 
         val result = mutableListOf<AudioFile>()
         val seenPaths = HashSet<String>()
@@ -120,12 +165,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             if (seenPaths.add(it.path)) result.add(it)
         }
 
-        // 2. Pistas dentro de carpetas seleccionadas
-        if (selectedFolders.isNotEmpty()) {
-            all.filter { audio ->
-                selectedFolders.any { folderPath -> audio.path.startsWith(folderPath) }
-            }.forEach {
-                if (seenPaths.add(it.path)) result.add(it)
+        // 2. Pistas dentro de carpetas seleccionadas (resolviendo por nodo en el árbol)
+        if (selectedFolders.isNotEmpty() && root != null) {
+            for (folderPath in selectedFolders) {
+                val folderNode = findNodeByPath(root, folderPath) ?: continue
+                flattenAudios(folderNode).forEach { audio ->
+                    if (seenPaths.add(audio.path)) result.add(audio)
+                }
             }
         }
         return result
@@ -181,9 +227,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun navigateToFolder(folder: FolderNode) {
+        _currentNode.value = folder
+    }
+
     fun navigateToFolder(folderName: String) {
         val current = _currentNode.value ?: return
         val target = current.subfolders[folderName]
+            ?: current.subfolders.values.firstOrNull { it.name == folderName }
         if (target != null) {
             _currentNode.value = target
         }

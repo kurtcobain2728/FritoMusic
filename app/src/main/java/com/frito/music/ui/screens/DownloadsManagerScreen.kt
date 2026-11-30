@@ -69,7 +69,27 @@ fun DownloadsManagerScreen(onBack: () -> Unit) {
         },
         containerColor = appColors.background
     ) { padding ->
-        if (workInfos.isEmpty()) {
+        val sortedWorkInfos = remember(workInfos) {
+            workInfos.sortedWith(
+                compareBy<WorkInfo>(
+                    { info ->
+                        when (info.state) {
+                            WorkInfo.State.RUNNING -> 0
+                            WorkInfo.State.ENQUEUED -> 1
+                            WorkInfo.State.BLOCKED -> 2
+                            else -> 3
+                        }
+                    },
+                    { info ->
+                        info.tags.firstOrNull { it.startsWith("track_order:") }
+                            ?.removePrefix("track_order:")
+                            ?.toIntOrNull() ?: Int.MAX_VALUE
+                    }
+                )
+            )
+        }
+
+        if (sortedWorkInfos.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
                     text = "No hay descargas recientes",
@@ -85,7 +105,7 @@ fun DownloadsManagerScreen(onBack: () -> Unit) {
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(workInfos) { workInfo ->
+                items(sortedWorkInfos, key = { it.id }) { workInfo ->
                     DownloadItem(workInfo)
                 }
             }
@@ -101,24 +121,21 @@ fun DownloadItem(workInfo: WorkInfo) {
     // Datos de diagnóstico (los escribe el worker en outputData al fallar)
     val errorDetail = workInfo.outputData.getString("error")
     val errorLog = workInfo.outputData.getString("errorLog")
-    val isFailed = workInfo.state == WorkInfo.State.FAILED
+    val isFailed = workInfo.state == WorkInfo.State.FAILED || workInfo.outputData.getBoolean("failed", false)
 
     var showLogDialog by remember { mutableStateOf(false) }
 
-    // Aquí idealmente recuperaríamos el título del WorkData original o usamos el ID
-    // Como el Request no guarda los inputs originales en WorkInfo.outputData hasta terminar, 
-    // y progress solo tiene lo que enviamos en progress:
-    
     val progressData = workInfo.progress
     val progress = progressData.getInt(OnlineMusicDownloadWorker.PROGRESS, 0)
     val speed = progressData.getString(OnlineMusicDownloadWorker.SPEED) ?: ""
     val downloadedMb = progressData.getFloat(OnlineMusicDownloadWorker.DOWNLOADED_MB, 0f)
     val totalMb = progressData.getFloat(OnlineMusicDownloadWorker.TOTAL_MB, 0f)
-    val isRunning = workInfo.state == WorkInfo.State.RUNNING || workInfo.state == WorkInfo.State.ENQUEUED
+    val isRunning = workInfo.state == WorkInfo.State.RUNNING ||
+        workInfo.state == WorkInfo.State.ENQUEUED ||
+        workInfo.state == WorkInfo.State.BLOCKED
 
-    // El worker reporta PROGRESS (0-100). Antes se calculaba con TOTAL_MB que
-    // nunca llegaba (>0), así que la barra quedaba clavada en 0.
     val progressFloat = when {
+        isFailed -> 0f
         workInfo.state == WorkInfo.State.SUCCEEDED -> 1f
         workInfo.state == WorkInfo.State.RUNNING -> (progress / 100f).coerceIn(0f, 1f)
         else -> 0f
@@ -129,19 +146,19 @@ fun DownloadItem(workInfo: WorkInfo) {
         label = "downloadProgress"
     )
     
-    val statusText = when (workInfo.state) {
-        WorkInfo.State.ENQUEUED -> "En cola"
-        WorkInfo.State.RUNNING -> "Descargando..."
-        WorkInfo.State.SUCCEEDED -> "Completado"
-        WorkInfo.State.FAILED -> "Error"
-        WorkInfo.State.CANCELLED -> "Cancelado"
+    val statusText = when {
+        isFailed -> "Error"
+        workInfo.state == WorkInfo.State.ENQUEUED || workInfo.state == WorkInfo.State.BLOCKED -> "En cola"
+        workInfo.state == WorkInfo.State.RUNNING -> "Descargando..."
+        workInfo.state == WorkInfo.State.SUCCEEDED -> "Completado"
+        workInfo.state == WorkInfo.State.CANCELLED -> "Cancelado"
         else -> "Desconocido"
     }
 
-    val statusColor = when (workInfo.state) {
-        WorkInfo.State.SUCCEEDED -> Color(0xFF4CAF50)
-        WorkInfo.State.FAILED -> Color(0xFFF44336)
-        WorkInfo.State.RUNNING -> appColors.accent
+    val statusColor = when {
+        isFailed -> Color(0xFFF44336)
+        workInfo.state == WorkInfo.State.SUCCEEDED -> Color(0xFF4CAF50)
+        workInfo.state == WorkInfo.State.RUNNING -> appColors.accent
         else -> appColors.textSecondary
     }
 
@@ -149,7 +166,7 @@ fun DownloadItem(workInfo: WorkInfo) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFF222222))
+            .background(appColors.surface)
             .clickable(enabled = isFailed && (!errorDetail.isNullOrEmpty() || !errorLog.isNullOrEmpty())) {
                 showLogDialog = true
             }
@@ -160,11 +177,11 @@ fun DownloadItem(workInfo: WorkInfo) {
             modifier = Modifier
                 .size(40.dp)
                 .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFF333333)),
+                .background(appColors.background),
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = if (workInfo.state == WorkInfo.State.FAILED) Icons.Default.Error else Icons.Default.Download,
+                imageVector = if (isFailed) Icons.Default.Error else Icons.Default.Download,
                 contentDescription = null,
                 tint = statusColor
             )
@@ -180,6 +197,7 @@ fun DownloadItem(workInfo: WorkInfo) {
             ) {
                 val trackName = workInfo.progress.getString("trackName")
                     ?: workInfo.outputData.getString("trackName")
+                    ?: workInfo.tags.firstOrNull { it.startsWith("track_label:") }?.removePrefix("track_label:")
                     ?: "Descarga ${workInfo.id.toString().take(6)}"
                 Text(
                     text = trackName,
@@ -187,7 +205,8 @@ fun DownloadItem(workInfo: WorkInfo) {
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
                 )
                 Text(
                     text = statusText,
@@ -298,7 +317,7 @@ fun DownloadItem(workInfo: WorkInfo) {
             text = {
                 Text(
                     text = fullLog,
-                    color = Color(0xFFCFD8DC),
+                    color = appColors.textSecondary,
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
                     fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
@@ -320,7 +339,7 @@ fun DownloadItem(workInfo: WorkInfo) {
                     Text("Cerrar", color = appColors.textSecondary)
                 }
             },
-            containerColor = Color(0xFF1E1E1E),
+            containerColor = appColors.surface,
             shape = RoundedCornerShape(16.dp)
         )
     }

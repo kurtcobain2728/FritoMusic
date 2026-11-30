@@ -18,6 +18,15 @@ import java.io.File
  */
 object FileOperations {
 
+    private val SUPPORTED_EXTENSIONS = setOf("mp3", "m4a", "flac", "opus", "webm", "ogg", "wav", "aac")
+
+    private fun escapeSqlLike(value: String): String {
+        return value
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+    }
+
     fun renameAudio(context: Context, audio: AudioFile, newTitle: String): Boolean {
         val safeTitle = StorageUtils.sanitizeFilename(newTitle).trim()
         if (safeTitle.isBlank()) return false
@@ -26,7 +35,14 @@ object FileOperations {
         val ext = oldFile.extension.ifEmpty { "mp3" }
         val newFile = File(oldFile.parentFile, "$safeTitle.$ext")
 
+        // Evitar sobrescribir otro archivo existente distinto al actual
+        if (oldFile.absolutePath != newFile.absolutePath && newFile.exists()) {
+            Log.w("FileOperations", "Ya existe un archivo con el nombre ${newFile.name}")
+            return false
+        }
+
         var finalPath = audio.path
+        var diskRenamed = false
 
         // 1. Intentar renombrar el archivo físico en el almacenamiento
         if (oldFile.exists() && oldFile.absolutePath != newFile.absolutePath) {
@@ -34,16 +50,26 @@ object FileOperations {
                 val renamed = oldFile.renameTo(newFile)
                 if (renamed && newFile.exists()) {
                     finalPath = newFile.absolutePath
+                    diskRenamed = true
+                    // Renombrar archivos sidecar (.lrc, .jpg) si existen
+                    listOf("lrc", "jpg").forEach { sidecarExt ->
+                        val oldSidecar = File(oldFile.parentFile, "${oldFile.nameWithoutExtension}.$sidecarExt")
+                        val newSidecar = File(newFile.parentFile, "${newFile.nameWithoutExtension}.$sidecarExt")
+                        if (oldSidecar.exists() && !newSidecar.exists()) {
+                            runCatching { oldSidecar.renameTo(newSidecar) }
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.w("FileOperations", "No se pudo renombrar en disco: ${e.message}")
             }
         }
 
-        // 2. Persistir el nuevo título personalizado en CustomNamesManager
-        CustomNamesManager.setCustomAudioTitle(audio.path, finalPath, safeTitle)
+        // 2. Persistir el nuevo título personalizado en CustomNamesManager (migrando artista/álbum si cambió la ruta)
+        CustomNamesManager.migrateAudioPath(audio.path, finalPath, safeTitle)
 
         // 3. Actualizar la fila en MediaStore DIRECTAMENTE (¡NUNCA borrar la fila!)
+        var mediaStoreUpdated = false
         try {
             val audioUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, audio.id)
             val values = ContentValues().apply {
@@ -54,20 +80,20 @@ object FileOperations {
                     put(MediaStore.Audio.Media.DATA, finalPath)
                 }
             }
-            context.contentResolver.update(audioUri, values, null, null)
+            mediaStoreUpdated = context.contentResolver.update(audioUri, values, null, null) > 0
         } catch (e: Exception) {
             Log.w("FileOperations", "Error al actualizar fila de MediaStore: ${e.message}")
         }
 
         // 4. Notificar al MediaScanner si cambió la ruta en disco
-        if (finalPath != audio.path) {
+        if (diskRenamed) {
             val targetFile = File(finalPath)
             if (targetFile.exists()) {
                 StorageUtils.scanAudioFile(context, targetFile, title = safeTitle)
             }
         }
 
-        return true
+        return diskRenamed || mediaStoreUpdated || oldFile.absolutePath == newFile.absolutePath
     }
 
     fun renameFolder(context: Context, folder: FolderNode, newName: String): Boolean {
@@ -76,24 +102,33 @@ object FileOperations {
 
         val oldDir = resolveFolderDirectory(folder)
         var finalDirPath = folder.realPath
+        var finalRelativePath = folder.path
+        var diskRenamed = false
 
         if (oldDir != null && oldDir.exists() && oldDir.isDirectory) {
             val newDir = File(oldDir.parentFile, safeName)
             if (oldDir.absolutePath != newDir.absolutePath) {
+                if (newDir.exists()) {
+                    Log.w("FileOperations", "Ya existe una carpeta con el nombre ${newDir.name}")
+                    return false
+                }
                 try {
                     val renamed = oldDir.renameTo(newDir)
                     if (renamed && newDir.exists()) {
+                        diskRenamed = true
                         finalDirPath = newDir.absolutePath
+                        val parentRel = folder.path.substringBeforeLast('/', "")
+                        finalRelativePath = if (parentRel.isBlank()) "/$safeName" else "$parentRel/$safeName"
 
-                        // Actualizar rutas en MediaStore para audios contenidos
-                        val oldPathPrefix = oldDir.absolutePath
-                        val newPathPrefix = newDir.absolutePath
+                        // Actualizar rutas en MediaStore únicamente dentro de la carpeta exacta (con '/' final)
+                        val oldPathPrefix = oldDir.absolutePath.trimEnd('/')
+                        val newPathPrefix = newDir.absolutePath.trimEnd('/')
                         try {
                             val cursor = context.contentResolver.query(
                                 MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                                 arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DATA),
-                                "${MediaStore.Audio.Media.DATA} LIKE ?",
-                                arrayOf("$oldPathPrefix%"),
+                                "${MediaStore.Audio.Media.DATA} LIKE ? ESCAPE '\\'",
+                                arrayOf("${escapeSqlLike(oldPathPrefix)}/%"),
                                 null
                             )
                             cursor?.use { c ->
@@ -102,8 +137,8 @@ object FileOperations {
                                 while (c.moveToNext()) {
                                     val id = c.getLong(idCol)
                                     val currentData = c.getString(dataCol)
-                                    if (currentData != null && currentData.startsWith(oldPathPrefix)) {
-                                        val updatedData = currentData.replaceFirst(oldPathPrefix, newPathPrefix)
+                                    if (currentData != null && currentData.startsWith("$oldPathPrefix/")) {
+                                        val updatedData = newPathPrefix + currentData.removePrefix(oldPathPrefix)
                                         val itemUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
                                         val cv = ContentValues().apply {
                                             @Suppress("DEPRECATION")
@@ -125,27 +160,25 @@ object FileOperations {
             }
         }
 
-        // Persistir nombre personalizado de carpeta
-        CustomNamesManager.setCustomFolderName(folder.path, folder.path, safeName)
+        // Persistir nombre personalizado de carpeta usando la ruta final
+        CustomNamesManager.setCustomFolderName(folder.path, finalRelativePath, safeName)
         if (finalDirPath.isNotBlank()) {
             CustomNamesManager.setCustomFolderName(folder.realPath, finalDirPath, safeName)
         }
 
-        return true
+        return diskRenamed || oldDir == null || oldDir.name == safeName
     }
 
     fun deleteAudio(context: Context, audio: AudioFile): Boolean {
         return try {
             val file = File(audio.path)
-            if (file.exists()) {
-                file.delete()
-            }
-            context.contentResolver.delete(
+            val fileDeleted = if (file.exists()) file.delete() else true
+            val rowsDeleted = context.contentResolver.delete(
                 MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                 "${MediaStore.Audio.Media._ID} = ?",
                 arrayOf(audio.id.toString())
             )
-            true
+            fileDeleted || !file.exists() || rowsDeleted > 0
         } catch (e: Exception) {
             Log.e("FileOperations", "Error al eliminar audio: ${e.message}")
             false
@@ -155,18 +188,17 @@ object FileOperations {
     fun deleteFolder(context: Context, folder: FolderNode): Boolean {
         return try {
             val dir = resolveFolderDirectory(folder)
-            val dirPath = dir?.absolutePath ?: folder.realPath
-            if (dir != null && dir.exists()) {
-                dir.deleteRecursively()
-            }
-            if (dirPath.isNotBlank()) {
-                context.contentResolver.delete(
+            val rawDirPath = (dir?.absolutePath ?: folder.realPath).trimEnd('/')
+            val dirDeleted = if (dir != null && dir.exists()) dir.deleteRecursively() else true
+            var rowsDeleted = 0
+            if (rawDirPath.isNotBlank()) {
+                rowsDeleted = context.contentResolver.delete(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    "${MediaStore.Audio.Media.DATA} LIKE ?",
-                    arrayOf("$dirPath%")
+                    "${MediaStore.Audio.Media.DATA} LIKE ? ESCAPE '\\'",
+                    arrayOf("${escapeSqlLike(rawDirPath)}/%")
                 )
             }
-            true
+            dirDeleted || (dir != null && !dir.exists()) || rowsDeleted > 0
         } catch (e: Exception) {
             Log.e("FileOperations", "Error al eliminar carpeta: ${e.message}")
             false
@@ -187,7 +219,6 @@ object FileOperations {
     }
 
     private fun scanDirectoryRecursively(context: Context, dir: File) {
-        val files = dir.listFiles() ?: return
         val audioPaths = mutableListOf<String>()
         val mimeTypes = mutableListOf<String>()
 
@@ -196,18 +227,9 @@ object FileOperations {
                 f.listFiles()?.forEach { walk(it) }
             } else {
                 val ext = f.extension.lowercase()
-                if (ext in listOf("mp3", "m4a", "flac", "opus", "ogg", "wav", "aac")) {
+                if (ext in SUPPORTED_EXTENSIONS) {
                     audioPaths.add(f.absolutePath)
-                    mimeTypes.add(
-                        when (ext) {
-                            "flac" -> "audio/flac"
-                            "m4a", "aac" -> "audio/mp4"
-                            "opus" -> "audio/opus"
-                            "ogg" -> "audio/ogg"
-                            "wav" -> "audio/wav"
-                            else -> "audio/mpeg"
-                        }
-                    )
+                    mimeTypes.add(StorageUtils.mimeTypeForExtension(ext))
                 }
             }
         }

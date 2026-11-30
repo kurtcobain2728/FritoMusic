@@ -2,11 +2,16 @@ package com.frito.music.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 data class HiddenItem(
     val path: String,
@@ -23,16 +28,22 @@ data class HiddenItem(
 object HiddenItemsManager {
     private const val PREFS_NAME = "frito_hidden_items"
     private const val KEY_ITEMS = "saved_hidden_items"
+    private val EMULATED_USER_REGEX = Regex("""^/storage/emulated/\d+""")
+    private val SD_ROOT_PREFIX_REGEX = Regex("""^/storage/([^/]+)""")
 
+    @Volatile
     private var prefs: SharedPreferences? = null
+    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     private val _hiddenItems = MutableStateFlow<List<HiddenItem>>(emptyList())
     val hiddenItems: StateFlow<List<HiddenItem>> = _hiddenItems.asStateFlow()
 
-    private val hiddenFolderPaths = HashSet<String>()
-    private val hiddenAudioPaths = HashSet<String>()
+    private val hiddenFolderPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val hiddenAudioPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    @Synchronized
     fun init(context: Context) {
+        if (prefs != null) return
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         loadHiddenItems()
     }
@@ -63,8 +74,8 @@ object HiddenItemsManager {
                     )
                     list.add(item)
                     if (isFolder) {
-                        hiddenFolderPaths.add(path)
-                        if (realPath.isNotBlank()) hiddenFolderPaths.add(realPath)
+                        hiddenFolderPaths.add(path.trimEnd('/'))
+                        if (realPath.isNotBlank()) hiddenFolderPaths.add(realPath.trimEnd('/'))
                     } else {
                         hiddenAudioPaths.add(path)
                         if (realPath.isNotBlank()) hiddenAudioPaths.add(realPath)
@@ -77,59 +88,84 @@ object HiddenItemsManager {
         }
     }
 
-    private fun saveHiddenItems() {
-        try {
-            val jsonArray = JSONArray()
-            _hiddenItems.value.forEach { item ->
-                val obj = JSONObject().apply {
-                    put("path", item.path)
-                    put("name", item.name)
-                    put("isFolder", item.isFolder)
-                    put("realPath", item.realPath)
-                    put("dateHidden", item.dateHidden)
+    private fun saveHiddenItems(snapshot: List<HiddenItem>) {
+        val sp = prefs ?: return
+        saveScope.launch {
+            try {
+                val jsonArray = JSONArray()
+                snapshot.forEach { item ->
+                    val obj = JSONObject().apply {
+                        put("path", item.path)
+                        put("name", item.name)
+                        put("isFolder", item.isFolder)
+                        put("realPath", item.realPath)
+                        put("dateHidden", item.dateHidden)
+                    }
+                    jsonArray.put(obj)
                 }
-                jsonArray.put(obj)
+                sp.edit().putString(KEY_ITEMS, jsonArray.toString()).apply()
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
-            prefs?.edit()?.putString(KEY_ITEMS, jsonArray.toString())?.apply()
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
+    }
+
+    internal fun toRelativeDisplayPath(absolutePath: String): String {
+        return when {
+            absolutePath.startsWith("/storage/emulated/") ->
+                absolutePath.replaceFirst(EMULATED_USER_REGEX, "")
+            absolutePath.startsWith("/storage/") ->
+                absolutePath.replaceFirst(SD_ROOT_PREFIX_REGEX, "/Tarjeta SD")
+            else -> absolutePath
+        }
+    }
+
+    internal fun matchesFolderBoundary(candidatePath: String, hiddenFolderPath: String): Boolean {
+        val cleanHidden = hiddenFolderPath.trimEnd('/')
+        if (cleanHidden.isBlank()) return false
+        return candidatePath == cleanHidden || candidatePath.startsWith("$cleanHidden/")
     }
 
     fun isFolderHidden(path: String, realPath: String = ""): Boolean {
         if (path.isBlank() && realPath.isBlank()) return false
-        if (hiddenFolderPaths.contains(path) || (realPath.isNotBlank() && hiddenFolderPaths.contains(realPath))) {
+        val cleanPath = path.trimEnd('/')
+        val cleanReal = realPath.trimEnd('/')
+        if ((cleanPath.isNotBlank() && hiddenFolderPaths.contains(cleanPath)) ||
+            (cleanReal.isNotBlank() && hiddenFolderPaths.contains(cleanReal))
+        ) {
             return true
         }
-        // Si una carpeta contenedora superior está oculta
         return hiddenFolderPaths.any { hiddenPath ->
-            (path.isNotBlank() && (path == hiddenPath || path.startsWith("$hiddenPath/"))) ||
-            (realPath.isNotBlank() && (realPath == hiddenPath || realPath.startsWith("$hiddenPath/")))
+            (cleanPath.isNotBlank() && matchesFolderBoundary(cleanPath, hiddenPath)) ||
+                (cleanReal.isNotBlank() && matchesFolderBoundary(cleanReal, hiddenPath))
         }
     }
 
     fun isAudioHidden(path: String): Boolean {
         if (path.isBlank()) return false
         if (hiddenAudioPaths.contains(path)) return true
-        // O si su carpeta contenedora está oculta
+        val relativePath = toRelativeDisplayPath(path)
         return hiddenFolderPaths.any { folderPath ->
-            path.startsWith("$folderPath/") || path.contains(folderPath)
+            matchesFolderBoundary(path, folderPath) ||
+                (relativePath != path && matchesFolderBoundary(relativePath, folderPath))
         }
     }
 
+    @Synchronized
     fun hideFolder(path: String, name: String, realPath: String = "") {
         if (path.isBlank() && realPath.isBlank()) return
         val current = _hiddenItems.value.toMutableList()
         val key = path.ifBlank { realPath }
         if (current.none { it.path == key }) {
             current.add(0, HiddenItem(path = key, name = name, isFolder = true, realPath = realPath))
-            hiddenFolderPaths.add(key)
-            if (realPath.isNotBlank()) hiddenFolderPaths.add(realPath)
+            hiddenFolderPaths.add(key.trimEnd('/'))
+            if (realPath.isNotBlank()) hiddenFolderPaths.add(realPath.trimEnd('/'))
             _hiddenItems.value = current
-            saveHiddenItems()
+            saveHiddenItems(current)
         }
     }
 
+    @Synchronized
     fun hideAudio(path: String, name: String) {
         if (path.isBlank()) return
         val current = _hiddenItems.value.toMutableList()
@@ -137,10 +173,11 @@ object HiddenItemsManager {
             current.add(0, HiddenItem(path = path, name = name, isFolder = false))
             hiddenAudioPaths.add(path)
             _hiddenItems.value = current
-            saveHiddenItems()
+            saveHiddenItems(current)
         }
     }
 
+    @Synchronized
     fun hideMultiple(
         folders: List<Triple<String, String, String>>, // (path, name, realPath)
         audios: List<Pair<String, String>>             // (path, name)
@@ -151,8 +188,8 @@ object HiddenItemsManager {
             val key = path.ifBlank { realPath }
             if (key.isNotBlank() && current.none { it.path == key }) {
                 current.add(0, HiddenItem(path = key, name = name, isFolder = true, realPath = realPath))
-                hiddenFolderPaths.add(key)
-                if (realPath.isNotBlank()) hiddenFolderPaths.add(realPath)
+                hiddenFolderPaths.add(key.trimEnd('/'))
+                if (realPath.isNotBlank()) hiddenFolderPaths.add(realPath.trimEnd('/'))
                 changed = true
             }
         }
@@ -165,30 +202,35 @@ object HiddenItemsManager {
         }
         if (changed) {
             _hiddenItems.value = current
-            saveHiddenItems()
+            saveHiddenItems(current)
         }
     }
 
+    @Synchronized
     fun unhideItem(path: String) {
         val current = _hiddenItems.value.toMutableList()
         val item = current.find { it.path == path }
         val removed = current.removeAll { it.path == path }
         if (removed) {
-            hiddenFolderPaths.remove(path)
+            hiddenFolderPaths.remove(path.trimEnd('/'))
             hiddenAudioPaths.remove(path)
             if (item != null && item.realPath.isNotBlank()) {
-                hiddenFolderPaths.remove(item.realPath)
+                hiddenFolderPaths.remove(item.realPath.trimEnd('/'))
                 hiddenAudioPaths.remove(item.realPath)
             }
             _hiddenItems.value = current
-            saveHiddenItems()
+            saveHiddenItems(current)
         }
     }
 
+    @Synchronized
     fun unhideAll() {
         _hiddenItems.value = emptyList()
         hiddenFolderPaths.clear()
         hiddenAudioPaths.clear()
-        prefs?.edit()?.remove(KEY_ITEMS)?.apply()
+        val sp = prefs ?: return
+        saveScope.launch {
+            sp.edit().remove(KEY_ITEMS).apply()
+        }
     }
 }

@@ -11,6 +11,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.session.MediaController
@@ -19,27 +20,43 @@ import com.frito.music.data.models.AudioFile
 import com.frito.music.data.models.LyricsUiState
 import com.frito.music.data.network.yt.StreamClientUtils
 import com.frito.music.data.network.yt.YouTubeRepository
+import com.frito.music.data.repository.CustomNamesManager
 import com.frito.music.data.repository.FavoritesRepository
 import com.frito.music.data.repository.LyricsRepository
 import com.frito.music.data.repository.PlaylistRepository
+import com.frito.music.data.repository.RecapManager
+import com.frito.music.data.repository.StreamHistoryManager
 import com.frito.music.data.repository.YouTubeLoginManager
-import com.frito.music.downloader.OnlineQuality
 import com.frito.music.downloader.OnlineQualityResolver
 import com.frito.music.service.MusicService
+import com.frito.music.service.PlayerCacheHolder
+import com.google.common.util.concurrent.ListenableFuture
+import com.music.innertube.models.Album
+import com.music.innertube.models.Artist
+import com.music.innertube.models.SongItem
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 class PlayerViewModel(application: Application) : AndroidViewModel(application) {
     private var mediaController: MediaController? = null
+    private var controllerFuture: ListenableFuture<MediaController>? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying = _isPlaying.asStateFlow()
@@ -65,9 +82,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         updateRealAudioFormat()
     }
 
-    /** Limpia el estado "preparando" cuando la resolución de la URL falla,
+    /**
+     * Limpia el estado "preparando" cuando la resolución de la URL falla,
      * para que no quede un mini-player fantasma colgado. Si había una cola
-     * sonando, restaura el track que realmente está sonando. */
+     * sonando, restaura el track que realmente está sonando.
+     */
     fun clearPreparingAudio() {
         val controller = mediaController
         if (controller != null && controller.mediaItemCount > 0 && controller.currentMediaItem != null) {
@@ -85,7 +104,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _progress = MutableStateFlow(0f)
     val progress = _progress.asStateFlow()
-    
+
     private val _positionMs = MutableStateFlow(0L)
     val positionMs = _positionMs.asStateFlow()
 
@@ -104,14 +123,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _playbackPitch = MutableStateFlow(1.0f)
     val playbackPitch: StateFlow<Float> = _playbackPitch.asStateFlow()
 
-    private val audioFilesMap = mutableMapOf<String, AudioFile>()
-
-    /**
-     * videoId REAL de YouTube de cada mediaId de la cola de streaming.
-     * El AudioFile solo guarda la URL resuelta (googlevideo), que NO contiene
-     * el videoId: sin este map no se puede dar like ni añadir a playlist.
-     */
-    private val videoIdsByMediaId = mutableMapOf<String, String>()
+    private val audioFilesMap = ConcurrentHashMap<String, AudioFile>()
+    private val videoIdsByMediaId = ConcurrentHashMap<String, String>()
 
     private val _currentVideoId = MutableStateFlow<String?>(null)
     val currentVideoId: StateFlow<String?> = _currentVideoId.asStateFlow()
@@ -119,42 +132,40 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _realAudioFormat = MutableStateFlow<RealAudioFormatInfo?>(null)
     val realAudioFormat: StateFlow<RealAudioFormatInfo?> = _realAudioFormat.asStateFlow()
 
-    // --- Cola de streaming con resolución perezosa de URLs ---
-    // Los items pendientes se encolan con uri vacía y se resuelven cuando
-    // ExoPlayer llega a ellos. Clave = mediaId del item -> videoId de YouTube.
-    private val pendingStreamVideoIds = LinkedHashMap<String, String>()
+    private val pendingStreamVideoIds = ConcurrentHashMap<String, String>()
     private var streamResolver: (suspend (String) -> String?)? = null
     private var resolvingIndex = -1
-    // Generación de cola: invalida resoluciones en curso cuando se cambia de cola
+    private var recoveryJob: Job? = null
+    @Volatile
     private var queueGeneration = 0L
-    // Intentos de recuperación por canción en esta cola: 1er fallo → reintento
-    // por YouTube (NewPipe primero), 2º fallo → fuentes alternativas
-    // (JioSaavn/Qobuz), 3er fallo → saltar. Evita bucles si las URLs nuevas
-    // vuelven a fallar; se limpia al construir una cola nueva.
-    private val streamRecoveryAttempts = mutableMapOf<String, Int>()
-    // Canciones que ya demostraron que YouTube no las sirve (p. ej. restricción
-    // de edad): en reproducciones posteriores van directo a las alternativas.
-    private val alternativeOnlyVideoIds = mutableSetOf<String>()
-    // Fallos consecutivos de stream sin ninguna reproducción exitosa: al
-    // superar el límite se detiene y se avisa (en vez de saltar toda la cola)
+    private var lastRecordedMediaId: String? = null
+    private val streamRecoveryAttempts = ConcurrentHashMap<String, Int>()
+    private val alternativeOnlyVideoIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private var consecutiveStreamFailures = 0
     private val maxConsecutiveStreamFailures = 2
 
     private val favoritesRepository = FavoritesRepository(application)
     val favorites = favoritesRepository.favorites
-    
+
     private val playlistRepository = PlaylistRepository(application)
     val playlists = playlistRepository.playlists
-    
+
     val equalizerManager = com.frito.music.audio.AudioEffectManagerProvider.getManager(application)
-    
+
     val isCurrentFavorite = combine(currentAudio, favoritesRepository.favorites) { audio, favs ->
-        audio?.path?.let { favs.contains(it) } ?: false
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), false)
+        audio?.path?.takeIf { isLocalPath(it) }?.let { favs.contains(it) } ?: false
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     init {
         initializeController()
         startProgressUpdater()
+    }
+
+    private fun isLocalPath(path: String): Boolean {
+        return path.isNotBlank() &&
+            !path.startsWith("http://") &&
+            !path.startsWith("https://") &&
+            !path.startsWith("${MusicService.LAZY_STREAM_SCHEME}://")
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -163,13 +174,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             getApplication(),
             ComponentName(getApplication(), MusicService::class.java)
         )
-        val controllerFuture = MediaController.Builder(getApplication(), sessionToken).buildAsync()
-        
-        controllerFuture.addListener({
-            mediaController = controllerFuture.get()
-            val controller = mediaController ?: return@addListener
+        val future = MediaController.Builder(getApplication(), sessionToken).buildAsync()
+        controllerFuture = future
 
-            // 1. Sincronizar estado base si MusicService ya está activo en segundo plano
+        future.addListener({
+            val controller = runCatching { future.get() }.getOrNull() ?: return@addListener
+            mediaController = controller
+            MusicService.isUiControllerAttached = true
+
             _isPlaying.value = controller.isPlaying
             _shuffleModeEnabled.value = controller.shuffleModeEnabled
 
@@ -188,7 +200,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _playbackSpeed.value = controller.playbackParameters.speed
             _playbackPitch.value = controller.playbackParameters.pitch
 
-            // 2. Recuperar la pista en reproducción actual
             val initialItem = controller.currentMediaItem
             if (initialItem != null) {
                 val id = initialItem.mediaId
@@ -214,6 +225,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 if (!videoId.isNullOrBlank()) {
                     videoIdsByMediaId[id] = videoId
                     _currentVideoId.value = videoId
+                } else {
+                    _currentVideoId.value = null
                 }
                 loadLyricsForCurrentAudio()
             }
@@ -227,6 +240,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     val id = item.mediaId
                     val meta = item.mediaMetadata
                     val metaExtras = meta.extras
+                    val itemVideoId = metaExtras?.getString("videoId")
+                        ?: item.localConfiguration?.customCacheKey
+                    if (!itemVideoId.isNullOrBlank()) {
+                        videoIdsByMediaId[id] = itemVideoId
+                    }
                     val recovered = audioFilesMap[id] ?: AudioFile(
                         id = id.hashCode().toLong(),
                         title = meta.title?.toString() ?: "Desconocido",
@@ -250,13 +268,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _isPlaying.value = isPlaying
-                    // Si algo está sonando, la racha de fallos se rompe y la
-                    // canción actual recupera intentos para futuros fallos
                     if (isPlaying) {
                         consecutiveStreamFailures = 0
-                        controller.currentMediaItem?.mediaId?.let { mediaId ->
-                            videoIdsByMediaId[mediaId]?.let { videoId ->
-                                streamRecoveryAttempts.remove(videoId)
+                        if (controller.currentPosition >= 3_000L) {
+                            controller.currentMediaItem?.mediaId?.let { mediaId ->
+                                videoIdsByMediaId[mediaId]?.let { videoId ->
+                                    streamRecoveryAttempts.remove(videoId)
+                                }
                             }
                         }
                     }
@@ -289,22 +307,49 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     )
                     audioFilesMap[id] = audio
                     _currentAudio.value = audio
-                    com.frito.music.data.repository.RecapManager.recordPlayback(
-                        title = audio.title,
-                        artist = audio.artist,
-                        album = audio.album,
-                        albumUri = audio.albumUri,
-                        durationMs = audio.durationMs
-                    )
+
                     if (!videoId.isNullOrBlank()) {
                         videoIdsByMediaId[id] = videoId
                         _currentVideoId.value = videoId
-                        notifyPlaybackRegistered(videoId)
+                    } else {
+                        _currentVideoId.value = null
                     }
+
+                    val isReplacedSameItem = reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
+                        id == lastRecordedMediaId
+                    if (!isReplacedSameItem) {
+                        lastRecordedMediaId = id
+                        RecapManager.recordPlayback(
+                            title = audio.title,
+                            artist = audio.artist,
+                            album = audio.album,
+                            albumUri = audio.albumUri,
+                            durationMs = audio.durationMs
+                        )
+                        if (!videoId.isNullOrBlank()) {
+                            val durationSec = (audio.durationMs / 1000L).toInt().coerceAtLeast(0)
+                            StreamHistoryManager.recordSong(
+                                SongItem(
+                                    id = videoId,
+                                    title = audio.title.ifBlank { "Canción" },
+                                    artists = listOf(Artist(name = audio.artist.ifBlank { "Stream" }, id = null)),
+                                    album = audio.album.takeIf { it.isNotBlank() && it != "Álbum Desconocido" }
+                                        ?.let { Album(name = it, id = "") },
+                                    duration = durationSec,
+                                    thumbnail = audio.albumUri.orEmpty(),
+                                    endpoint = null
+                                )
+                            )
+                            notifyPlaybackRegistered(videoId)
+                        }
+                    }
+
                     _currentQueueIndex.value = controller.currentMediaItemIndex
                     _durationMs.value = controller.duration.coerceAtLeast(0L)
                     resolveCurrentIfPending()
-                    loadLyricsForCurrentAudio()
+                    if (!isReplacedSameItem) {
+                        loadLyricsForCurrentAudio()
+                    }
                     updateRealAudioFormat()
                 }
 
@@ -327,7 +372,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     _shuffleModeEnabled.value = shuffleModeEnabled
                 }
 
-                override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) {
+                override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
                     _playbackSpeed.value = playbackParameters.speed
                     _playbackPitch.value = playbackParameters.pitch
                 }
@@ -349,7 +394,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val p = pitch.coerceIn(0.25f, 2.0f)
         _playbackSpeed.value = s
         _playbackPitch.value = p
-        mediaController?.playbackParameters = androidx.media3.common.PlaybackParameters(s, p)
+        mediaController?.playbackParameters = PlaybackParameters(s, p)
     }
 
     fun applySpeedPitchPreset(preset: String) {
@@ -365,7 +410,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val current = _currentAudio.value
         val videoId = _currentVideoId.value
 
-        val isLocal = current?.path?.let { !it.startsWith("http://") && !it.startsWith("https://") } ?: false
+        val isLocal = videoId.isNullOrBlank() && current?.path?.let { isLocalPath(it) } == true
         val resolved = videoId?.let { YouTubeRepository.getResolvedFormatDetails(it) }
 
         val audioTrack = controller?.currentTracks?.groups
@@ -376,7 +421,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             }
 
         if (resolved != null) {
-            val trackBitrate = (audioTrack?.bitrate ?: 0).takeIf { it > 0 } ?: (resolved.bitrate)
+            val trackBitrate = (audioTrack?.bitrate ?: 0).takeIf { it > 0 } ?: resolved.bitrate
             val trackSampleRate = (audioTrack?.sampleRate ?: 0).takeIf { it > 0 } ?: resolved.sampleRate
             val channels = (audioTrack?.channelCount ?: 2).coerceAtLeast(1)
             _realAudioFormat.value = RealAudioFormatInfo(
@@ -469,32 +514,36 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val controller = mediaController ?: return
         val current = _currentAudio.value ?: return
         val videoId = _currentVideoId.value ?: return
+        val targetMediaId = controller.currentMediaItem?.mediaId ?: return
+        val targetGeneration = queueGeneration
+
         viewModelScope.launch {
+            YouTubeRepository.invalidateStreamUrl(videoId)
             YouTubeRepository.clearStreamUrlCache()
-            val currentPos = controller.currentPosition
-            val isCurrentlyPlaying = controller.isPlaying
+            PlayerCacheHolder.removeForVideoSync(videoId)
+
             val newUrl = resolveStreamWithFallback(videoId, current.title, current.artist, preferNewPipe = false)
             if (!newUrl.isNullOrBlank()) {
-                val updatedAudio = current.copy(path = newUrl)
-                _currentAudio.value = updatedAudio
-                val key = controller.currentMediaItem?.mediaId
-                if (key != null) {
-                    audioFilesMap[key] = updatedAudio
-                }
+                val c = mediaController ?: return@launch
+                if (targetGeneration != queueGeneration) return@launch
+                val currentIdx = c.currentMediaItemIndex
+                val currentItem = c.currentMediaItem ?: return@launch
+                if (currentIdx !in 0 until c.mediaItemCount || currentItem.mediaId != targetMediaId) return@launch
 
-                val currentIdx = controller.currentMediaItemIndex
-                if (currentIdx in 0 until controller.mediaItemCount) {
-                    val currentItem = controller.getMediaItemAt(currentIdx)
-                    controller.replaceMediaItem(
-                        currentIdx,
-                        currentItem.buildUpon()
-                            .setUri(Uri.parse(newUrl))
-                            .setCustomCacheKey(videoId)
-                            .build()
-                    )
-                    controller.seekTo(currentPos)
-                    if (isCurrentlyPlaying) controller.play()
-                }
+                val resumePos = c.currentPosition.coerceAtLeast(0L)
+                val wasPlaying = c.isPlaying || c.playWhenReady
+
+                updateResolvedStreamItem(
+                    controller = c,
+                    index = currentIdx,
+                    mediaId = targetMediaId,
+                    videoId = videoId,
+                    resolvedUrl = newUrl,
+                    forceReplaceActive = true
+                )
+                c.seekTo(resumePos)
+                c.prepare()
+                if (wasPlaying) c.play()
                 updateRealAudioFormat()
             }
         }
@@ -516,46 +565,76 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (!key.isNullOrBlank()) {
             audioFilesMap[key] = updated
         }
+        val idx = _currentQueueIndex.value
+        val q = _currentQueue.value
+        if (idx in q.indices) {
+            _currentQueue.value = q.toMutableList().apply { set(idx, updated) }
+        }
 
-        com.frito.music.data.repository.CustomNamesManager.setCustomAudioMetadata(
-            path = current.path,
-            title = finalTitle,
-            artist = finalArtist,
-            album = finalAlbum
-        )
+        if (isLocalPath(current.path)) {
+            CustomNamesManager.setCustomAudioMetadata(
+                path = current.path,
+                title = finalTitle,
+                artist = finalArtist,
+                album = finalAlbum
+            )
+        }
     }
 
     private fun startProgressUpdater() {
         viewModelScope.launch {
-            while (true) {
-                if (_isPlaying.value) {
+            _isPlaying.collectLatest { playing ->
+                if (playing) {
+                    while (isActive) {
+                        mediaController?.let { controller ->
+                            val pos = controller.currentPosition.coerceAtLeast(0L)
+                            val dur = controller.duration.coerceAtLeast(1L)
+                            _positionMs.value = pos
+                            _progress.value = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                            if (pos >= 5_000L) {
+                                controller.currentMediaItem?.mediaId?.let { mediaId ->
+                                    videoIdsByMediaId[mediaId]?.let { vid ->
+                                        streamRecoveryAttempts.remove(vid)
+                                    }
+                                }
+                            }
+                        }
+                        delay(250L)
+                    }
+                } else {
                     mediaController?.let { controller ->
                         val pos = controller.currentPosition.coerceAtLeast(0L)
                         val dur = controller.duration.coerceAtLeast(1L)
                         _positionMs.value = pos
                         _progress.value = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
                     }
-                    delay(250L)
-                } else {
-                    delay(500L)
                 }
             }
         }
     }
 
-    /**
-     * Construye y encola los MediaItems. Genera un mediaId ÚNICO por posición
-     * ("q{generación}-i{índice}") en lugar de usar audio.id (hash del videoId),
-     * lo que elimina colisiones entre pistas distintas.
-     * Devuelve las claves mediaId generadas, alineadas con [audios].
-     */
+    private fun buildLazyStreamUri(videoId: String, title: String, artist: String): Uri {
+        return Uri.Builder()
+            .scheme(MusicService.LAZY_STREAM_SCHEME)
+            .authority(videoId)
+            .appendQueryParameter("t", title)
+            .appendQueryParameter("a", artist)
+            .build()
+    }
+
     private fun buildAndSetQueue(
         audios: List<AudioFile>,
         startIndex: Int,
         videoIds: List<String>? = null
     ): List<String> {
         val controller = mediaController ?: return emptyList()
+        if (audios.isEmpty()) return emptyList()
+        val safeStart = startIndex.coerceIn(0, audios.lastIndex)
+
         queueGeneration++
+        lastRecordedMediaId = null
+        recoveryJob?.cancel()
+        recoveryJob = null
 
         audioFilesMap.clear()
         pendingStreamVideoIds.clear()
@@ -565,7 +644,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         consecutiveStreamFailures = 0
         _currentVideoId.value = null
         _currentQueue.value = audios
-        _currentQueueIndex.value = startIndex
+        _currentQueueIndex.value = safeStart
 
         val keys = mutableListOf<String>()
         val mediaItems = audios.mapIndexed { index, audio ->
@@ -589,14 +668,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 .setAlbumTitle(audio.album)
                 .setExtras(extras)
 
-            if (audio.albumUri != null && audio.albumUri.isNotEmpty()) {
+            if (!audio.albumUri.isNullOrEmpty()) {
                 metadataBuilder.setArtworkUri(Uri.parse(audio.albumUri))
             }
 
-            // path vacío = item pendiente de resolver (stream); se encola sin uri real
             val uri = when {
                 audio.path.startsWith("http://") || audio.path.startsWith("https://") ->
                     Uri.parse(audio.path)
+                audio.path.isEmpty() && !vid.isNullOrBlank() ->
+                    buildLazyStreamUri(vid, audio.title, audio.artist)
                 audio.path.isEmpty() -> Uri.EMPTY
                 else -> Uri.fromFile(File(audio.path))
             }
@@ -613,7 +693,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             builder.build()
         }
 
-        controller.setMediaItems(mediaItems, startIndex, C.TIME_UNSET)
+        controller.setMediaItems(mediaItems, safeStart, C.TIME_UNSET)
         controller.prepare()
         controller.play()
         return keys
@@ -625,9 +705,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Cola de streaming: solo el ítem [startIndex] trae URL resuelta (arranque
-     * rápido); el resto se resuelve perezosamente vía [resolver] cuando ExoPlayer
-     * llega a cada uno.
+     * Cola de streaming: el ítem [startIndex] ya trae URL resuelta (arranque rápido);
+     * el resto usa URI perezosa `fritostream://` y también se pre-resuelve en background.
      */
     fun playStreamQueue(
         audios: List<AudioFile>,
@@ -636,103 +715,158 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         resolver: suspend (videoId: String) -> String?
     ) {
         val keys = buildAndSetQueue(audios, startIndex, videoIds)
-        if (keys.size != videoIds.size) return
+        if (keys.size != videoIds.size || keys.isEmpty()) return
+        val safeStart = startIndex.coerceIn(0, keys.lastIndex)
         streamResolver = resolver
         keys.forEachIndexed { index, key ->
             videoIdsByMediaId[key] = videoIds[index]
-            // El ítem inicial ya viene resuelto: no marcarlo como pendiente
-            if (index != startIndex) {
+            if (index != safeStart) {
                 pendingStreamVideoIds[key] = videoIds[index]
             }
         }
-        // Exponer el videoId real del ítem que empieza a sonar
-        _currentVideoId.value = videoIds[startIndex]
+        _currentVideoId.value = videoIds[safeStart]
 
-        // Pre-resolución eficiente en segundo plano: resuelve solo los siguientes 1-2 ítems
-        // para no sobrecalentar la CPU con decenas de descifrados JS simultáneos de Rhino
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO) {
             val generation = queueGeneration
-            val endPreResolve = (startIndex + 2).coerceAtMost(keys.size - 1)
-            for (idx in (startIndex + 1)..endPreResolve) {
+            val endPreResolve = (safeStart + 2).coerceAtMost(keys.size - 1)
+            for (idx in (safeStart + 1)..endPreResolve) {
                 if (generation != queueGeneration) return@launch
                 val key = keys.getOrNull(idx) ?: continue
                 if (!pendingStreamVideoIds.containsKey(key)) continue
                 val url = runCatching { resolver(videoIds[idx]) }.getOrNull()
                 if (url.isNullOrEmpty()) continue
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                withContext(Dispatchers.Main) {
                     if (generation != queueGeneration) return@withContext
                     if (pendingStreamVideoIds.remove(key) != null) {
                         val c = mediaController ?: return@withContext
-                        if (idx < c.mediaItemCount) {
-                            val item = c.getMediaItemAt(idx)
-                            c.replaceMediaItem(
-                                idx,
-                                item.buildUpon()
-                                    .setUri(Uri.parse(url))
-                                    .setCustomCacheKey(videoIds[idx])
-                                    .build()
-                            )
-                        }
+                        updateResolvedStreamItem(c, idx, key, videoIds[idx], url)
                     }
                 }
             }
         }
     }
 
-    /** Resuelve la URL del ítem actual si aún está pendiente (uri vacía) y pre-resuelve el siguiente. */
+    private fun updateResolvedStreamItem(
+        controller: MediaController,
+        index: Int,
+        mediaId: String,
+        videoId: String,
+        resolvedUrl: String,
+        forceReplaceActive: Boolean = false
+    ) {
+        if (index !in 0 until controller.mediaItemCount) return
+        val existingItem = controller.getMediaItemAt(index)
+        if (existingItem.mediaId != mediaId) return
+
+        val currentAudioObj = audioFilesMap[mediaId]
+        val updatedAudio = currentAudioObj?.copy(path = resolvedUrl)
+        if (updatedAudio != null) {
+            audioFilesMap[mediaId] = updatedAudio
+            val q = _currentQueue.value
+            if (index in q.indices) {
+                _currentQueue.value = q.toMutableList().apply { set(index, updatedAudio) }
+            }
+            if (controller.currentMediaItemIndex == index) {
+                _currentAudio.value = updatedAudio
+            }
+        }
+
+        // Si esta pista ya está activa y sonando/lista desde fritostream://, no reemplazarla
+        // salvo en recuperación explícita o cambio manual de calidad: reemplazarla a mitad
+        // de canción cortaría la reproducción activa y perdería la posición.
+        val isTargetCurrentlyActive = controller.currentMediaItemIndex == index
+        if (isTargetCurrentlyActive && !forceReplaceActive) {
+            val alreadyPlayingOrReady = controller.isPlaying ||
+                controller.playbackState == Player.STATE_READY ||
+                controller.currentPosition > 0L
+            if (alreadyPlayingOrReady) {
+                return
+            }
+        }
+
+        val updatedExtras = android.os.Bundle(existingItem.mediaMetadata.extras ?: android.os.Bundle()).apply {
+            putString("path", resolvedUrl)
+            putString("videoId", videoId)
+        }
+        val updatedMeta = existingItem.mediaMetadata.buildUpon()
+            .setExtras(updatedExtras)
+            .build()
+
+        controller.replaceMediaItem(
+            index,
+            existingItem.buildUpon()
+                .setUri(Uri.parse(resolvedUrl))
+                .setMediaMetadata(updatedMeta)
+                .setCustomCacheKey(videoId)
+                .build()
+        )
+    }
+
+    /** Resuelve la URL del ítem actual si aún está pendiente y pre-resuelve el siguiente real (soporta Shuffle). */
     private fun resolveCurrentIfPending() {
         val controller = mediaController ?: return
         val resolver = streamResolver ?: return
         val index = controller.currentMediaItemIndex
         val currentItem = controller.currentMediaItem ?: return
-        val videoId = pendingStreamVideoIds[currentItem.mediaId] ?: return
+        val currentMediaId = currentItem.mediaId
+        val nextIdx = controller.nextMediaItemIndex
+        val videoId = pendingStreamVideoIds[currentMediaId]
         val generationAtStart = queueGeneration
-        if (resolvingIndex == index) return // ya hay una resolución en curso para este índice
+
+        if (videoId == null) {
+            preResolveIndexIfPending(controller, resolver, nextIdx, generationAtStart)
+            return
+        }
+
+        if (resolvingIndex == index) return
         resolvingIndex = index
 
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO) {
             val url = runCatching { resolver(videoId) }.getOrNull()
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            withContext(Dispatchers.Main) {
                 resolvingIndex = -1
-                // Abortar si cambió la cola o el ítem actual mientras resolvíamos
                 val c = mediaController ?: return@withContext
                 if (generationAtStart != queueGeneration) return@withContext
                 val currentIdx = c.currentMediaItemIndex
                 if (currentIdx != index) return@withContext
                 val current = c.currentMediaItem ?: return@withContext
-                if (current.mediaId != currentItem.mediaId) return@withContext
+                if (current.mediaId != currentMediaId) return@withContext
                 if (!url.isNullOrEmpty()) {
-                    pendingStreamVideoIds.remove(current.mediaId)
-                    c.replaceMediaItem(
-                        index,
-                        current.buildUpon()
-                            .setUri(Uri.parse(url))
-                            .setCustomCacheKey(videoId)
-                            .build()
-                    )
-                    // Pre-resolver solo la siguiente canción si aún está pendiente
-                    val nextIdx = index + 1
-                    if (nextIdx < c.mediaItemCount) {
-                        val nextItem = c.getMediaItemAt(nextIdx)
-                        val nextVideoId = pendingStreamVideoIds[nextItem.mediaId]
-                        if (nextVideoId != null) {
-                            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                val nextUrl = runCatching { resolver(nextVideoId) }.getOrNull()
-                                if (!nextUrl.isNullOrEmpty()) {
-                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                        if (generationAtStart == queueGeneration && pendingStreamVideoIds.remove(nextItem.mediaId) != null) {
-                                            c.replaceMediaItem(
-                                                nextIdx,
-                                                nextItem.buildUpon()
-                                                    .setUri(Uri.parse(nextUrl))
-                                                    .setCustomCacheKey(nextVideoId)
-                                                    .build()
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                    pendingStreamVideoIds.remove(currentMediaId)
+                    val curUri = current.localConfiguration?.uri?.toString().orEmpty()
+                    if (curUri.startsWith("${MusicService.LAZY_STREAM_SCHEME}://") || curUri.isEmpty()) {
+                        updateResolvedStreamItem(c, index, currentMediaId, videoId, url)
+                        if (c.playbackState == Player.STATE_IDLE || c.playbackState == Player.STATE_ENDED) {
+                            c.prepare()
+                            c.play()
                         }
+                    }
+                }
+                preResolveIndexIfPending(c, resolver, c.nextMediaItemIndex, generationAtStart)
+            }
+        }
+    }
+
+    private fun preResolveIndexIfPending(
+        controller: MediaController,
+        resolver: suspend (String) -> String?,
+        targetIdx: Int,
+        generationAtStart: Long
+    ) {
+        if (targetIdx !in 0 until controller.mediaItemCount) return
+        val targetItem = controller.getMediaItemAt(targetIdx)
+        val targetMediaId = targetItem.mediaId
+        val targetVideoId = pendingStreamVideoIds[targetMediaId] ?: return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val nextUrl = runCatching { resolver(targetVideoId) }.getOrNull()
+            if (!nextUrl.isNullOrEmpty()) {
+                withContext(Dispatchers.Main) {
+                    val c = mediaController ?: return@withContext
+                    if (generationAtStart == queueGeneration &&
+                        pendingStreamVideoIds.remove(targetMediaId) != null
+                    ) {
+                        updateResolvedStreamItem(c, targetIdx, targetMediaId, targetVideoId, nextUrl)
                     }
                 }
             }
@@ -741,7 +875,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun notifyPlaybackRegistered(videoId: String) {
         if (!YouTubeLoginManager.isLoggedIn.value || videoId.isBlank()) return
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO) {
             try {
                 YouTubeRepository.registerPlayback(videoId)
                 android.util.Log.d("PlayerViewModel", "Playback registrado en YouTube: $videoId")
@@ -751,17 +885,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /**
-     * Resolución de stream con cadena de fallback completa (para reproducir):
-     *
-     *  1. YouTube por la vía preferida (clientes o NewPipe) — URL VALIDADA con
-     *     una petición Range mínima antes de devolverla.
-     *  2. YouTube por la vía opuesta si la anterior falla o da URL muerta.
-     *  3. Proveedores alternativos (JioSaavn 320 kbps con match estricto /
-     *     Qobuz lossless) para canciones bloqueadas por bot-detection.
-     *
-     * Devuelve la primera URL reproducible, o null si ninguna fuente sirve.
-     */
     suspend fun resolveStreamWithFallback(
         videoId: String,
         title: String,
@@ -789,22 +912,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         suspend fun tryAlternatives(): String? {
-            android.util.Log.i("FritoFallback", "  probando fuentes alternativas (JioSaavn/Qobuz)")
+            android.util.Log.i("FritoFallback", "  probando fuentes alternativas (Qobuz/JioSaavn)")
             val altUrl = runCatching {
-                OnlineQualityResolver.resolve(
-                    getApplication<Application>(),
-                    videoId,
+                OnlineQualityResolver.resolveAlternativesOnly(
+                    getApplication(),
                     title,
-                    artist,
-                    OnlineQuality.MEDIUM
-                ).getOrNull()?.streamUrl
+                    artist
+                )?.streamUrl
             }.getOrNull()
             if (!altUrl.isNullOrEmpty()) {
                 val playable = YouTubeRepository.isStreamUrlPlayable(altUrl)
-                android.util.Log.i("FritoFallback", "  Alternativa -> url=${altUrl.take(80)}… playable=$playable")
+                android.util.Log.i("FritoFallback", "  Alternativa -> playable=$playable")
                 if (playable) {
-                    // Recordar que esta canción se sirve por alternativas: las
-                    // próximas reproducciones van directo (sin reintentar YouTube)
                     alternativeOnlyVideoIds.add(videoId)
                     return altUrl
                 }
@@ -821,49 +940,34 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
 
-        // YouTube ya falló dos veces para esta canción (p. ej. restricción de
-        // edad en el CDN): alternativas primero y YouTube como último recurso.
         tryAlternatives()?.let { return it }
         tryYouTube(true)?.let { return it }
         tryYouTube(false)?.let { return it }
         return null
     }
 
-    /**
-     * Rescate en paralelo tras el primer fallo de playback. Lanza a la vez el
-     * reintento de YouTube (NewPipe primero, luego clientes) y las fuentes
-     * alternativas (JioSaavn/Qobuz), con espera acotada en cada uno.
-     *
-     * · preferAlternatives=true (403/416: bloqueo a nivel CDN) → gana Saavn
-     *   cuando llega (320 kbps, sin previews trampa); YouTube queda de respaldo.
-     * · preferAlternatives=false (fallo transitorio) → gana YouTube si responde
-     *   rápido; si no, las alternativas.
-     */
     private suspend fun resolveStreamInParallel(
         videoId: String,
         title: String,
         artist: String,
         preferAlternatives: Boolean,
-    ): String? = kotlinx.coroutines.coroutineScope {
-        val ytJob = async(kotlinx.coroutines.Dispatchers.IO) {
-            kotlinx.coroutines.withTimeoutOrNull(8_000) {
+    ): String? = coroutineScope {
+        val ytJob = async(Dispatchers.IO) {
+            withTimeoutOrNull(12_000) {
                 runCatching {
                     YouTubeRepository.getStreamUrlNewPipeFirst(videoId).getOrNull()
                         ?: YouTubeRepository.getStreamUrl(videoId).getOrNull()
                 }.getOrNull()
-                    ?.takeIf { YouTubeRepository.isStreamUrlPlayable(it) }
             }
         }
-        val altJob = async(kotlinx.coroutines.Dispatchers.IO) {
-            kotlinx.coroutines.withTimeoutOrNull(4_000) {
+        val altJob = async(Dispatchers.IO) {
+            withTimeoutOrNull(4_000) {
                 runCatching {
-                    OnlineQualityResolver.resolve(
-                        getApplication<Application>(),
-                        videoId,
+                    OnlineQualityResolver.resolveAlternativesOnly(
+                        getApplication(),
                         title,
-                        artist,
-                        OnlineQuality.MEDIUM
-                    ).getOrNull()?.streamUrl
+                        artist
+                    )?.streamUrl
                 }.getOrNull()
                     ?.takeIf { YouTubeRepository.isStreamUrlPlayable(it) }
             }
@@ -872,6 +976,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (preferAlternatives) {
             val altUrl = altJob.await()
             if (!altUrl.isNullOrEmpty()) {
+                ytJob.cancel()
                 alternativeOnlyVideoIds.add(videoId)
                 android.util.Log.i("FritoFallback", "  Paralelo -> ganó alternativa (Saavn/Qobuz) para $videoId")
                 return@coroutineScope altUrl
@@ -900,47 +1005,34 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         null
     }
 
-    /**
-     * Ante un error de playback en un ítem de STREAMING (resuelto o pendiente):
-     *
-     * 1) Re-resuelve la URL UNA vez probando NewPipe primero (otra vía de
-     *    extracción) y luego los clientes de Innertube, sin caché previa.
-     * 2) Si llega una URL nueva, reemplaza el ítem y reintenta la reproducción.
-     * 3) Si falla de nuevo, salta al siguiente ítem — pero si ya van 2 canciones
-     *    falladas seguidas sin reproducir ninguna, DETIENE y avisa al usuario
-     *    (antes saltaba toda la cola sin control).
-     *
-     * Ítems locales no se tocan (su error es real del archivo).
-     */
     private fun handleStreamPlaybackFailure(error: PlaybackException) {
         val controller = mediaController ?: return
         val index = controller.currentMediaItemIndex
         val currentItem = controller.currentMediaItem ?: return
         val videoId = videoIdsByMediaId[currentItem.mediaId]
-            ?: return // ítem local u otro problema: no intervenir
+            ?: currentItem.mediaMetadata.extras?.getString("videoId")
+            ?: currentItem.localConfiguration?.customCacheKey
+            ?: return
+        if (videoId.isBlank()) return
 
-        // Diagnóstico estilo FridaMusic: código HTTP y cliente que emitió la
-        // URL que falló. Un 403 marca ese cliente en backoff (10 min) para no
-        // volver a intentarlo en esta canción.
+        val resumePosMs = controller.currentPosition.coerceAtLeast(0L)
+        val shouldResumePlaying = controller.playWhenReady || controller.isPlaying
+
         val httpCode = findHttpStatusCode(error)
-        val failingUrl = currentItem.localConfiguration?.uri?.toString()
-        val failingClient = failingUrl
-            ?.takeIf { it.startsWith("http") }
-            ?.let { StreamClientUtils.resolveRequestProfile(it).requestedClientName }
+        val itemUri = currentItem.localConfiguration?.uri?.toString()
+        val effectiveUrl = itemUri?.takeIf { it.startsWith("http") }
+            ?: YouTubeRepository.getLastResolvedUrl(videoId)
+        val failingClientKey = effectiveUrl
+            ?.let { StreamClientUtils.resolveRequestProfile(it).clientKey }
         if (httpCode == 403) {
             android.util.Log.w(
                 "PlayerViewModel",
-                "403 del cliente=$failingClient para $videoId; backoff + re-resolución"
+                "403 del cliente=$failingClientKey para $videoId; backoff + re-resolución"
             )
         }
-        YouTubeRepository.markStreamClientFailed(videoId, failingClient, httpCode)
+        YouTubeRepository.markStreamClientFailed(videoId, failingClientKey, httpCode)
         YouTubeRepository.invalidateStreamUrl(videoId)
-        // Limpiar entradas corruptas/parciales de la caché de Media3 para esta
-        // canción: una entrada dañada hacía fallar el playback una y otra vez
-        // (ERROR_CODE_IO_UNSPECIFIED con http=null, sin pedir red).
-        com.frito.music.service.PlayerCacheHolder.removeForVideo(videoId)
 
-        // Demasiados fallos seguidos: parar y avisar en vez de saltar sin fin
         if (consecutiveStreamFailures >= maxConsecutiveStreamFailures) {
             runCatching { controller.stop() }
             android.widget.Toast.makeText(
@@ -951,24 +1043,30 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Hasta dos reintentos por canción en esta cola:
-        //  · 1er fallo → rescate en paralelo (YouTube + alternativas a la vez)
-        //  · 2º fallo  → fuentes alternativas (JioSaavn/Qobuz)
-        //  · 3er fallo → saltar (protege contra bucles infinitos)
         val attempt = (streamRecoveryAttempts[videoId] ?: 0) + 1
         streamRecoveryAttempts[videoId] = attempt
         if (attempt > 2) {
             consecutiveStreamFailures++
-            skipPending(controller, index)
+            if (consecutiveStreamFailures >= maxConsecutiveStreamFailures) {
+                runCatching { controller.stop() }
+                android.widget.Toast.makeText(
+                    getApplication(),
+                    "Varias canciones no se pudieron reproducir. Prueba de nuevo o inicia sesión.",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            } else {
+                skipPending(controller, index)
+            }
             return
         }
         val useAlternatives = attempt >= 2
 
         val generation = queueGeneration
         val audio = audioFilesMap[currentItem.mediaId]
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        recoveryJob?.cancel()
+        recoveryJob = viewModelScope.launch(Dispatchers.IO) {
+            PlayerCacheHolder.removeForVideoSync(videoId)
             val url = if (useAlternatives) {
-                // 2º fallo: alternativas primero, YouTube como último recurso
                 resolveStreamWithFallback(
                     videoId = videoId,
                     title = audio?.title ?: "",
@@ -977,41 +1075,57 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     skipYouTube = true
                 )
             } else {
-                // 1er fallo: rescate en paralelo (YouTube y Saavn a la vez)
                 resolveStreamInParallel(
                     videoId = videoId,
                     title = audio?.title ?: "",
                     artist = audio?.artist ?: "",
                     preferAlternatives = httpCode == 403 || httpCode == 416
+                ) ?: resolveStreamWithFallback(
+                    videoId = videoId,
+                    title = audio?.title ?: "",
+                    artist = audio?.artist ?: "",
+                    preferNewPipe = false,
+                    skipYouTube = false
                 )
             }
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            withContext(Dispatchers.Main) {
                 val c = mediaController ?: return@withContext
                 if (generation != queueGeneration) return@withContext
                 val idx = c.currentMediaItemIndex
                 val stillCurrent = idx == index && c.currentMediaItem?.mediaId == currentItem.mediaId
-                // Si el usuario ya cambió de canción manualmente, no tocar nada
                 if (!stillCurrent) return@withContext
                 if (!url.isNullOrEmpty()) {
                     pendingStreamVideoIds.remove(currentItem.mediaId)
-                    c.replaceMediaItem(
-                        index,
-                        currentItem.buildUpon()
-                            .setUri(Uri.parse(url))
-                            .setCustomCacheKey(videoId)
-                            .build()
+                    updateResolvedStreamItem(
+                        controller = c,
+                        index = index,
+                        mediaId = currentItem.mediaId,
+                        videoId = videoId,
+                        resolvedUrl = url,
+                        forceReplaceActive = true
                     )
+                    if (resumePosMs > 1_000L) {
+                        c.seekTo(index, resumePosMs)
+                    }
                     c.prepare()
-                    c.play()
+                    if (shouldResumePlaying) c.play()
                 } else {
                     consecutiveStreamFailures++
-                    skipPending(c, index)
+                    if (consecutiveStreamFailures >= maxConsecutiveStreamFailures) {
+                        runCatching { c.stop() }
+                        android.widget.Toast.makeText(
+                            getApplication(),
+                            "Varias canciones no se pudieron reproducir. Prueba de nuevo o inicia sesión.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        skipPending(c, index)
+                    }
                 }
             }
         }
     }
 
-    /** Busca el código HTTP dentro de la cadena de causas del error de Media3. */
     private fun findHttpStatusCode(error: PlaybackException): Int? {
         var cause: Throwable? = error
         var depth = 0
@@ -1025,7 +1139,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         return null
     }
 
-    /** Describe la cadena completa de causas de un error (para diagnóstico). */
     private fun describeError(error: Throwable): String {
         val sb = StringBuilder()
         var cause: Throwable? = error
@@ -1041,32 +1154,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun skipPending(controller: Player, index: Int) {
         if (index < controller.mediaItemCount - 1) {
-            // seekToDefaultPosition(index) salta al ítem y reinicia desde el inicio;
-            // seekTo(ms) espera Long (posición en ms), por eso no servía aquí
             controller.seekToDefaultPosition(index + 1)
             controller.prepare()
             controller.play()
         } else {
-            // No hay siguiente: detener en lugar de dejar el reproductor
-            // atrapado en buffering/reintentos
             runCatching { controller.stop() }
         }
     }
 
     fun playPause() {
         mediaController?.let {
-            // Guard: sin cola cargada no hay nada que reanudar (evita reanimar
-            // una cola vieja tras un fallo de stream)
             if (it.mediaItemCount == 0) return
             if (it.isPlaying) it.pause() else it.play()
         }
     }
 
-    /**
-     * Cierra el mini-player desde su botón X: detiene la reproducción,
-     * vacía la cola y limpia el estado para que la barra desaparezca.
-     */
     fun stopAndClear() {
+        queueGeneration++
+        lastRecordedMediaId = null
+        recoveryJob?.cancel()
+        recoveryJob = null
+        recoveryJob?.cancel()
+        recoveryJob = null
         mediaController?.let {
             runCatching { it.pause() }
             runCatching { it.stop() }
@@ -1075,10 +1184,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         streamResolver = null
         pendingStreamVideoIds.clear()
         videoIdsByMediaId.clear()
+        streamRecoveryAttempts.clear()
+        alternativeOnlyVideoIds.clear()
+        consecutiveStreamFailures = 0
         resolvingIndex = -1
         audioFilesMap.clear()
         _currentAudio.value = null
         _currentVideoId.value = null
+        _realAudioFormat.value = null
         _currentQueue.value = emptyList()
         _currentQueueIndex.value = 0
         _isPlaying.value = false
@@ -1103,7 +1216,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 title = audio.title,
                 artist = audio.artist,
                 durationSeconds = durationSec,
-                localFilePath = if (audio.path.startsWith("http://") || audio.path.startsWith("https://") || audio.path.isEmpty()) null else audio.path,
+                localFilePath = if (isLocalPath(audio.path)) audio.path else null,
                 videoId = _currentVideoId.value,
                 forceRefresh = forceRefresh
             )
@@ -1164,24 +1277,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleRepeat() {
         mediaController?.let {
-            val nextMode = when(it.repeatMode) {
+            val nextMode = when (it.repeatMode) {
                 Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
                 Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
                 else -> Player.REPEAT_MODE_OFF
             }
             it.repeatMode = nextMode
             _repeatMode.value = nextMode
-            getApplication<Application>()
-                .getSharedPreferences("frito_player_prefs", Context.MODE_PRIVATE)
-                .edit()
-                .putInt("saved_repeat_mode", nextMode)
-                .apply()
         }
     }
 
     fun toggleFavorite() {
-        _currentAudio.value?.path?.let {
-            favoritesRepository.toggleFavorite(it)
+        val path = _currentAudio.value?.path ?: return
+        toggleFavorite(path)
+    }
+
+    fun toggleFavorite(songPath: String) {
+        if (songPath.isNotBlank() && isLocalPath(songPath)) {
+            favoritesRepository.toggleFavorite(songPath)
         }
     }
 
@@ -1194,14 +1307,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addCurrentAudioToPlaylist(playlistId: String) {
-        _currentAudio.value?.path?.let {
-            playlistRepository.addToPlaylist(playlistId, it)
+        val path = _currentAudio.value?.path ?: return
+        if (isLocalPath(path)) {
+            playlistRepository.addToPlaylist(playlistId, path)
         }
     }
 
     override fun onCleared() {
-        // Liberar el MediaController: sin esto queda un binding activo al
-        // MediaSessionService después de destruir el ViewModel.
+        MusicService.isUiControllerAttached = false
+        recoveryJob?.cancel()
+        recoveryJob = null
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
         mediaController?.release()
         mediaController = null
         super.onCleared()
@@ -1218,4 +1335,3 @@ data class RealAudioFormatInfo(
     val isLocal: Boolean = false,
     val sourceDescription: String = "YouTube Audio"
 )
-

@@ -1,8 +1,17 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     alias(libs.plugins.kotlin.serialization)
+}
+
+val signingPropertiesFile = rootProject.file("signing.properties")
+val signingProperties = Properties().apply {
+    if (signingPropertiesFile.exists()) {
+        signingPropertiesFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -22,10 +31,26 @@ android {
         }
     }
 
+    signingConfigs {
+        val storeFilePath = signingProperties.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+        val storePasswordVal = signingProperties.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+        val keyAliasVal = signingProperties.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+        val keyPasswordVal = signingProperties.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+        if (storeFilePath != null && storePasswordVal != null && keyAliasVal != null && keyPasswordVal != null) {
+            create("release") {
+                storeFile = rootProject.file(storeFilePath)
+                storePassword = storePasswordVal
+                keyAlias = keyAliasVal
+                keyPassword = keyPasswordVal
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -49,10 +74,6 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
-    }
-    lint {
-        disable += "FlowOperatorInvokedInComposition"
-        disable += "ComposableStateFlowValue"
     }
 }
 

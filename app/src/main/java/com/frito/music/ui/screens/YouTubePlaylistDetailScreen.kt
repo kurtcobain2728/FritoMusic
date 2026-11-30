@@ -60,12 +60,35 @@ fun YouTubePlaylistDetailScreen(
             .background(appColors.background)
     ) {
         if (isLoading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = Color(0xFF1DB954))
+            Box(modifier = Modifier.fillMaxSize()) {
+                CircularProgressIndicator(
+                    color = Color(0xFF1DB954),
+                    modifier = Modifier.align(Alignment.Center)
+                )
+                Box(
+                    modifier = Modifier
+                        .statusBarsPadding()
+                        .padding(top = 12.dp, start = 16.dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(appColors.surface)
+                        .clickable { onBack() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Volver",
+                        tint = appColors.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
             }
         } else if (errorMessage != null) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
                     Text(
                         text = errorMessage ?: "",
                         color = Color.Red,
@@ -77,8 +100,25 @@ fun YouTubePlaylistDetailScreen(
                             containerColor = Color(0xFF1DB954)
                         )
                     ) {
-                        Text("Reintentar")
+                        Text("Reintentar", color = Color.White)
                     }
+                }
+                Box(
+                    modifier = Modifier
+                        .statusBarsPadding()
+                        .padding(top = 12.dp, start = 16.dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(appColors.surface)
+                        .clickable { onBack() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Volver",
+                        tint = appColors.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
         } else if (playlistPage != null) {
@@ -126,9 +166,9 @@ fun YouTubePlaylistDetailScreen(
                                 .align(Alignment.BottomCenter)
                                 .background(
                                     Brush.verticalGradient(
-                                        colors = listOf(Color.Transparent, appColors.background),
-                                        startY = 0f,
-                                        endY = Float.POSITIVE_INFINITY
+                                        0f to Color.Transparent,
+                                        0.45f to appColors.background.copy(alpha = 0.72f),
+                                        1f to appColors.background
                                     )
                                 )
                         )
@@ -139,7 +179,7 @@ fun YouTubePlaylistDetailScreen(
                         ) {
                             Text(
                                 text = playlist.title,
-                                color = Color.White,
+                                color = appColors.textPrimary,
                                 fontSize = 28.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 maxLines = 2,
@@ -148,13 +188,13 @@ fun YouTubePlaylistDetailScreen(
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = playlist.author?.name ?: "Playlist",
-                                color = Color.White.copy(alpha = 0.7f),
+                                color = appColors.textSecondary,
                                 fontSize = 16.sp
                             )
                             if (songs.isNotEmpty()) {
                                 Text(
                                     text = "${songs.size} canciones",
-                                    color = Color.White.copy(alpha = 0.5f),
+                                    color = appColors.textSecondary.copy(alpha = 0.8f),
                                     fontSize = 14.sp
                                 )
                             }

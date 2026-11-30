@@ -4,32 +4,42 @@ import com.frito.music.data.models.LyricLine
 
 object LrcParser {
 
-    private val TIME_TAG_REGEX = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]""")
-    private val SYLLABLE_TAG_REGEX = Regex("""<(\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+)>""")
+    private val TIME_TAG_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]""")
+    private val SYLLABLE_TAG_REGEX = Regex("""<(\d{1,3}:\d{2}(?:\.\d{1,3})?|\d+)>""")
     private val KARAOKE_TAG_REGEX = Regex("""\{[^}]*\}""")
-    private val METADATA_TAG_REGEX = Regex("""^\[(ti|ar|al|by|offset|re|ve|length):.*\]""", RegexOption.IGNORE_CASE)
+    private val OFFSET_TAG_REGEX = Regex("""^\[offset:\s*([+-]?\d+)\s*\]$""", RegexOption.IGNORE_CASE)
+    private val METADATA_TAG_REGEX = Regex("""^\[(ti|ar|al|by|offset|re|ve|length):.*\]$""", RegexOption.IGNORE_CASE)
 
     /**
      * Parsea una cadena de texto en formato LRC estándar o extendido a una lista ordenada de LyricLine.
-     * Limpia etiquetas de tiempo por palabra/sílaba, efectos karaoke y metadatos no musicales.
+     * Soporta etiquetas [offset:±ms], minutos de 1 a 3 dígitos, limpieza de karaoke y entidades HTML.
      */
     fun parse(lrcContent: String): List<LyricLine> {
         if (lrcContent.isBlank()) return emptyList()
 
-        val result = mutableListOf<LyricLine>()
         val lines = lrcContent.lines()
+        var globalOffsetMs = 0L
+
+        for (line in lines) {
+            val trimmed = line.trim()
+            val offsetMatch = OFFSET_TAG_REGEX.matchEntire(trimmed)
+            if (offsetMatch != null) {
+                globalOffsetMs = offsetMatch.groupValues[1].toLongOrNull() ?: 0L
+                break
+            }
+        }
+
+        val result = mutableListOf<LyricLine>()
 
         for (line in lines) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
 
-            // Ignorar líneas que son exclusivamente metadatos del archivo LRC
             if (METADATA_TAG_REGEX.matches(trimmed)) continue
 
             val allMatches = TIME_TAG_REGEX.findAll(trimmed).toList()
             if (allMatches.isEmpty()) continue
 
-            // Remover etiquetas de tiempo de línea, marcas por sílaba (<00:12.34>) y tags karaoke ({...})
             val text = trimmed
                 .replace(TIME_TAG_REGEX, "")
                 .replace(SYLLABLE_TAG_REGEX, "")
@@ -40,7 +50,6 @@ object LrcParser {
                 .replace("&apos;", "'")
                 .trim()
 
-            // Si la línea quedó vacía tras retirar las marcas de tiempo, omitir
             if (text.isEmpty()) continue
 
             for (match in allMatches) {
@@ -55,7 +64,9 @@ object LrcParser {
                     else -> 0L
                 }
 
-                val timestampMs = minutes * 60_000L + seconds * 1_000L + millis
+                // Según especificación LRC, un offset positivo adelanta la letra (resta tiempo al timestamp)
+                val rawTimestampMs = minutes * 60_000L + seconds * 1_000L + millis
+                val timestampMs = (rawTimestampMs - globalOffsetMs).coerceAtLeast(0L)
                 result.add(LyricLine(timestampMs = timestampMs, text = text))
             }
         }

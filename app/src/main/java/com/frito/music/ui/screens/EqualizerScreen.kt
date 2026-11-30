@@ -190,10 +190,12 @@ fun VerticalEQBand(
                         onDragStart = { offset ->
                             val newValue = 1f - (offset.y / size.height).coerceIn(0f, 1f)
                             currentDragValue = newValue
+                            onValueChange(newValue)
                         },
                         onVerticalDrag = { change, _ ->
                             val newValue = 1f - (change.position.y / size.height).coerceIn(0f, 1f)
                             currentDragValue = newValue
+                            onValueChange(newValue)
                         },
                         onDragEnd = {
                             currentDragValue?.let { onValueChange(it) }

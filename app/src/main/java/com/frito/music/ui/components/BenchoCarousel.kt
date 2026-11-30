@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -31,8 +31,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.frito.music.ui.theme.Glassmorphism
@@ -45,10 +47,12 @@ import com.music.innertube.models.ArtistItem
 import com.music.innertube.models.SongItem
 import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private data class RenderCard<T>(
+private data class OrbitalRenderCard<T>(
     val index: Int,
     val item: T,
     val x: Float,
@@ -59,56 +63,63 @@ private data class RenderCard<T>(
     val depth: Float
 )
 
-/**
- * Carrusel 3D orbital tipo tornamesa inspirado en Carousel de bencho.dev / Flutter.
- * Las tarjetas giran en un anillo cilíndrico en el espacio 3D:
- * - x = sin(th) * orbit
- * - y = -(1 - f) * lean
- * - scale = lerp(depthScale, 1.0, f)
- * - rotY = -sin(th) * 22°
- * - rotZ = ángulo orgánico único por tarjeta
- */
 @Composable
-fun BenchoCarousel(
-    songs: List<SongItem>,
-    onPlaySong: (SongItem, List<SongItem>) -> Unit,
-    modifier: Modifier = Modifier,
-    title: String? = null,
-    isVideo: Boolean = false,
-    onSeeAll: (() -> Unit)? = null
+private fun <T> BenchoOrbitalCarousel(
+    items: List<T>,
+    itemKey: (Int, T) -> Any,
+    headerTitle: String?,
+    headerSeeAllText: String? = null,
+    onSeeAll: (() -> Unit)? = null,
+    orbitRadius: Dp,
+    leanHeight: Dp,
+    backScale: Float,
+    pullDistance: Dp,
+    stageHeight: Dp,
+    cardWidth: Dp,
+    cardHeight: Dp,
+    cardShape: Shape,
+    cardAngles: List<Float> = emptyList(),
+    bobDurationMs: Int = 4800,
+    bobAmplitudePx: Float = 9f,
+    bobPhaseMultiplier: Double = 1.3,
+    isArtistMode: Boolean = false,
+    onCardClick: (T) -> Unit,
+    cardContent: @Composable BoxScope.(item: T, isFront: Boolean) -> Unit,
+    bottomBar: @Composable (currentIndex: Int, currentItem: T, glideTo: (Int) -> Unit) -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    if (songs.isEmpty()) return
+    if (items.isEmpty()) return
 
     val appColors = LocalAppColors.current
     val haptics = rememberAppHaptics()
     val coroutineScope = rememberCoroutineScope()
     val isDark = appColors.isDark
 
-    val turnAnim = remember { Animatable(0f) }
-    val maxTurn = (songs.size - 1).toFloat()
-    val cardAngles = remember { listOf(-3.8f, 2.4f, -1.8f, 3.2f, 1.2f) }
+    val turnAnim = remember(items.size) { Animatable(0f) }
+    val maxTurn = (items.size - 1).coerceAtLeast(0).toFloat()
 
-    // Animación de respiración / flotación en reposo
-    val infiniteTransition = rememberInfiniteTransition(label = "bob")
-    val bobProgress by infiniteTransition.animateFloat(
+    val infiniteTransition = rememberInfiniteTransition(label = "orbitalBob")
+    val bobProgressState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = (2 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(4800, easing = LinearEasing),
+            animation = tween(bobDurationMs, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "bobProgress"
+        label = "orbitalBobProgress"
     )
 
-    val currentIndex = turnAnim.value.toInt().coerceIn(0, songs.size - 1)
-    val currentSong = songs[currentIndex]
+    val currentIndex by remember(items.size) {
+        derivedStateOf { turnAnim.value.roundToInt().coerceIn(0, items.size - 1) }
+    }
+    val currentItem = items[currentIndex]
 
-    fun glideTo(target: Int) {
-        val clamped = target.coerceIn(0, songs.size - 1).toFloat()
+    val glideTo: (Int) -> Unit = { target ->
+        val clamped = target.coerceIn(0, items.size - 1).toFloat()
         coroutineScope.launch {
             turnAnim.animateTo(
                 targetValue = clamped,
-                animationSpec = tween(440, easing = FastOutSlowInEasing)
+                animationSpec = tween(420, easing = FastOutSlowInEasing)
             )
         }
     }
@@ -118,31 +129,27 @@ fun BenchoCarousel(
             .fillMaxWidth()
             .padding(vertical = 8.dp)
     ) {
-        // Cabecera con título, contador y botón "Ver más"
-        if (title != null) {
+        if (headerTitle != null || onSeeAll != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = title,
-                    color = appColors.textPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "${currentIndex + 1} de ${songs.size}",
-                    color = appColors.textSecondary.copy(alpha = 0.7f),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (onSeeAll != null) {
-                    Spacer(modifier = Modifier.width(8.dp))
+                if (headerTitle != null) {
                     Text(
-                        text = "Ver más",
+                        text = headerTitle,
+                        color = appColors.textPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+                if (onSeeAll != null && headerSeeAllText != null) {
+                    Text(
+                        text = headerSeeAllText,
                         color = Glassmorphism.emeraldAccent,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -152,445 +159,24 @@ fun BenchoCarousel(
                                 haptics.light()
                                 onSeeAll()
                             }
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
             }
         }
 
-        // Escenario del Carrusel 3D Orbital
         val density = LocalDensity.current
-        val orbitPx = with(density) { 112.dp.toPx() }
-        val leanPx = with(density) { 26.dp.toPx() }
-        val backScale = 0.68f
-        val pullPx = with(density) { 150.dp.toPx() }
+        val orbitPx = with(density) { orbitRadius.toPx() }
+        val leanPx = with(density) { leanHeight.toPx() }
+        val pullPx = with(density) { pullDistance.toPx() }
 
         var isDragging by remember { mutableStateOf(false) }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(235.dp)
-                .pointerInput(songs.size) {
-                    var dragStartTurn = 0f
-                    var dragStartX = 0f
-                    var lastDragX = 0f
-                    var lastDragTime = 0L
-                    var velocity = 0f
-
-                    detectHorizontalDragGestures(
-                        onDragStart = { offset ->
-                            isDragging = true
-                            dragStartX = offset.x
-                            lastDragX = offset.x
-                            dragStartTurn = turnAnim.value
-                            lastDragTime = System.currentTimeMillis()
-                            velocity = 0f
-                        },
-                        onHorizontalDrag = { change, _ ->
-                            val now = System.currentTimeMillis()
-                            val dt = now - lastDragTime
-                            if (dt > 0) {
-                                val dx = change.position.x - lastDragX
-                                velocity = (dx / dt.toFloat()) * 1000f
-                                lastDragX = change.position.x
-                                lastDragTime = now
-                            }
-
-                            val totalDx = change.position.x - dragStartX
-                            val rawTurn = dragStartTurn - (totalDx / pullPx)
-                            val clampedTurn = when {
-                                rawTurn < 0f -> rawTurn * 0.28f
-                                rawTurn > maxTurn -> maxTurn + (rawTurn - maxTurn) * 0.28f
-                                else -> rawTurn
-                            }
-                            coroutineScope.launch {
-                                turnAnim.snapTo(clampedTurn)
-                            }
-                        },
-                        onDragEnd = {
-                            isDragging = false
-                            val carry = (-velocity / 750f).coerceIn(-2f, 2f)
-                            val target = (turnAnim.value + carry).toInt().coerceIn(0, songs.size - 1)
-                            haptics.tick()
-                            glideTo(target)
-                        },
-                        onDragCancel = {
-                            isDragging = false
-                            val target = turnAnim.value.toInt().coerceIn(0, songs.size - 1)
-                            glideTo(target)
-                        }
-                    )
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            val turn = turnAnim.value
-            val visibleCards = mutableListOf<RenderCard<SongItem>>()
-
-            for (i in songs.indices) {
-                val diff = i - turn
-                if (kotlin.math.abs(diff) > 2.3f) continue
-
-                val th = diff * ((2f * PI.toFloat()) / 5.0f)
-                val depth = ((cos(th) + 1.0f) / 2.0f).coerceIn(0f, 1f)
-
-                val x = sin(th) * orbitPx
-                val y = -(1.0f - depth) * leanPx
-                val s = backScale + (1.0f - backScale) * depth
-                val rotY = -sin(th) * 24.0f
-                val naturalAngle = cardAngles[i % cardAngles.size]
-                val bobY = if (isDragging) 0f else sin(bobProgress.toDouble() + i * 1.3).toFloat() * 10f
-                val bobAngle = if (isDragging) 0f else cos(bobProgress.toDouble() + i * 1.3).toFloat() * 1.2f
-
-                visibleCards.add(
-                    RenderCard(
-                        index = i,
-                        item = songs[i],
-                        x = x,
-                        y = y + bobY,
-                        scale = s,
-                        rotY = rotY,
-                        rotZ = naturalAngle + bobAngle,
-                        depth = depth
-                    )
-                )
-            }
-
-            // Ordenar de atrás hacia adelante para que la tarjeta frontal quede encima
-            visibleCards.sortBy { it.depth }
-
-            visibleCards.forEach { card ->
-                val isFront = kotlin.math.abs(card.index - turn) < 0.45f
-                val context = LocalContext.current
-
-                Box(
-                    modifier = Modifier
-                        .graphicsLayer {
-                            cameraDistance = 16f * density.density
-                            translationX = card.x
-                            translationY = card.y
-                            scaleX = card.scale
-                            scaleY = card.scale
-                            rotationY = card.rotY
-                            rotationZ = card.rotZ
-                        }
-                        .size(width = 145.dp, height = 200.dp)
-                        .glowShadow(
-                            color = Color.Black,
-                            alpha = if (isDark) 0.50f else 0.18f,
-                            blurRadius = if (isFront) 24.dp else 14.dp,
-                            offsetY = 8.dp,
-                            shape = RoundedCornerShape(20.dp)
-                        )
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(appColors.surface)
-                        .border(
-                            width = 1.2.dp,
-                            color = if (isFront) Glassmorphism.emeraldAccent.copy(alpha = 0.50f)
-                            else Color.White.copy(alpha = if (isDark) 0.12f else 0.20f),
-                            shape = RoundedCornerShape(20.dp)
-                        )
-                        .clickable {
-                            if (isFront) {
-                                haptics.medium()
-                                onPlaySong(card.item, songs)
-                            } else {
-                                haptics.light()
-                                glideTo(card.index)
-                            }
-                        }
-                ) {
-                    // Carátula
-                    Icon(
-                        imageVector = Icons.Default.MusicNote,
-                        contentDescription = null,
-                        tint = appColors.textSecondary.copy(alpha = 0.35f),
-                        modifier = Modifier
-                            .size(64.dp)
-                            .align(Alignment.Center)
-                    )
-
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(card.item.thumbnail.resize(width = 250))
-                            .crossfade(200)
-                            .build(),
-                        contentDescription = card.item.title,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
-                    )
-
-                    // Insignia VIDEO para videoclips musicales oficiales
-                    if (isVideo) {
-                        Surface(
-                            color = Color(0xCC000000),
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier
-                                .padding(8.dp)
-                                .align(Alignment.TopStart)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    tint = Glassmorphism.emeraldAccent,
-                                    modifier = Modifier.size(10.dp)
-                                )
-                                Spacer(modifier = Modifier.width(3.dp))
-                                Text(
-                                    text = "VIDEO",
-                                    color = Color.White,
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    // Overlay con botón Play sobre la tarjeta frontal
-                    if (isFront) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.22f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .background(Glassmorphism.emeraldAccent)
-                                    .glowShadow(
-                                        color = Glassmorphism.emeraldAccent,
-                                        alpha = 0.45f,
-                                        blurRadius = 14.dp,
-                                        shape = CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = "Reproducir",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        // Tarjeta de Información y Controles de la Canción Frontal
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(if (isDark) Color(0x991E1E22) else Color(0xE6F5F5F7))
-                .border(
-                    width = 1.dp,
-                    color = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f),
-                    shape = RoundedCornerShape(16.dp)
-                )
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Botón anterior
-                IconButton(
-                    onClick = {
-                        if (currentIndex > 0) {
-                            haptics.light()
-                            glideTo(currentIndex - 1)
-                        }
-                    },
-                    enabled = currentIndex > 0,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBackIos,
-                        contentDescription = "Anterior",
-                        tint = if (currentIndex > 0) appColors.textPrimary else appColors.textSecondary.copy(alpha = 0.3f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Información
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = currentSong.title,
-                        color = appColors.textPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = currentSong.artists.joinToString(", ") { it.name },
-                        color = appColors.textSecondary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                // Botón reproducir canción enfocada
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .glowShadow(
-                            color = Glassmorphism.emeraldAccent,
-                            alpha = 0.38f,
-                            blurRadius = 10.dp,
-                            offsetY = 3.dp,
-                            shape = CircleShape
-                        )
-                        .clip(CircleShape)
-                        .background(Glassmorphism.emeraldAccent)
-                        .clickable {
-                            haptics.medium()
-                            onPlaySong(currentSong, songs)
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "Reproducir",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Botón siguiente
-                IconButton(
-                    onClick = {
-                        if (currentIndex < songs.size - 1) {
-                            haptics.light()
-                            glideTo(currentIndex + 1)
-                        }
-                    },
-                    enabled = currentIndex < songs.size - 1,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForwardIos,
-                        contentDescription = "Siguiente",
-                        tint = if (currentIndex < songs.size - 1) appColors.textPrimary else appColors.textSecondary.copy(alpha = 0.3f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-        }
-    }
-}
-
-/**
- * Carrusel 3D orbital tipo tornamesa para Artistas recomendados.
- */
-@Composable
-fun BenchoArtistCarousel(
-    artists: List<ArtistItem>,
-    onArtistClick: (String) -> Unit,
-    onSeeAllArtists: () -> Unit,
-    modifier: Modifier = Modifier,
-    title: String? = null
-) {
-    if (artists.isEmpty()) return
-
-    val appColors = LocalAppColors.current
-    val haptics = rememberAppHaptics()
-    val coroutineScope = rememberCoroutineScope()
-    val isDark = appColors.isDark
-
-    val turnAnim = remember { Animatable(0f) }
-    val maxTurn = (artists.size - 1).toFloat()
-
-    val infiniteTransition = rememberInfiniteTransition(label = "artistBob")
-    val bobProgress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(5200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "artistBobProgress"
-    )
-
-    val currentIndex = turnAnim.value.toInt().coerceIn(0, artists.size - 1)
-    val currentArtist = artists[currentIndex]
-
-    fun glideTo(target: Int) {
-        val clamped = target.coerceIn(0, artists.size - 1).toFloat()
-        coroutineScope.launch {
-            turnAnim.animateTo(
-                targetValue = clamped,
-                animationSpec = tween(440, easing = FastOutSlowInEasing)
-            )
-        }
-    }
-
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp)
-    ) {
-        // Cabecera con título y botón "Ver todo"
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = title ?: "Artistas para ti",
-                color = appColors.textPrimary,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = "Ver todo",
-                color = Glassmorphism.emeraldAccent,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable {
-                        haptics.light()
-                        onSeeAllArtists()
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            )
-        }
-
-        val density = LocalDensity.current
-        val orbitPx = with(density) { 110.dp.toPx() }
-        val leanPx = with(density) { 24.dp.toPx() }
-        val backScale = 0.70f
-        val pullPx = with(density) { 150.dp.toPx() }
-
-        var isDragging by remember { mutableStateOf(false) }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(200.dp)
-                .pointerInput(artists.size) {
+                .height(stageHeight)
+                .pointerInput(items.size) {
                     var dragStartTurn = 0f
                     var dragStartX = 0f
 
@@ -610,13 +196,13 @@ fun BenchoArtistCarousel(
                         },
                         onDragEnd = {
                             isDragging = false
-                            val target = turnAnim.value.toInt().coerceIn(0, artists.size - 1)
+                            val target = turnAnim.value.roundToInt().coerceIn(0, items.size - 1)
                             haptics.tick()
                             glideTo(target)
                         },
                         onDragCancel = {
                             isDragging = false
-                            val target = turnAnim.value.toInt().coerceIn(0, artists.size - 1)
+                            val target = turnAnim.value.roundToInt().coerceIn(0, items.size - 1)
                             glideTo(target)
                         }
                     )
@@ -624,11 +210,11 @@ fun BenchoArtistCarousel(
             contentAlignment = Alignment.Center
         ) {
             val turn = turnAnim.value
-            val visibleCards = mutableListOf<RenderCard<ArtistItem>>()
+            val visibleCards = ArrayList<OrbitalRenderCard<T>>(6)
 
-            for (i in artists.indices) {
+            for (i in items.indices) {
                 val diff = i - turn
-                if (kotlin.math.abs(diff) > 2.3f) continue
+                if (abs(diff) > 2.3f) continue
 
                 val th = diff * ((2f * PI.toFloat()) / 5.0f)
                 val depth = ((cos(th) + 1.0f) / 2.0f).coerceIn(0f, 1f)
@@ -637,115 +223,417 @@ fun BenchoArtistCarousel(
                 val y = -(1.0f - depth) * leanPx
                 val s = backScale + (1.0f - backScale) * depth
                 val rotY = -sin(th) * 22.0f
-                val bobY = if (isDragging) 0f else sin(bobProgress.toDouble() + i * 1.3).toFloat() * 8f
+                val baseAngle = if (cardAngles.isNotEmpty()) cardAngles[i % cardAngles.size] else 0f
+                val rotZ = baseAngle * (1.0f - depth * 0.45f)
 
                 visibleCards.add(
-                    RenderCard(
+                    OrbitalRenderCard(
                         index = i,
-                        item = artists[i],
+                        item = items[i],
                         x = x,
-                        y = y + bobY,
+                        y = y,
                         scale = s,
                         rotY = rotY,
-                        rotZ = 0f,
+                        rotZ = rotZ,
                         depth = depth
                     )
                 )
             }
 
-            visibleCards.sortBy { it.depth }
-
             visibleCards.forEach { card ->
-                val isFront = kotlin.math.abs(card.index - turn) < 0.45f
-                val context = LocalContext.current
-
-                Box(
-                    modifier = Modifier
-                        .graphicsLayer {
-                            cameraDistance = 16f * density.density
-                            translationX = card.x
-                            translationY = card.y
-                            scaleX = card.scale
-                            scaleY = card.scale
-                            rotationY = card.rotY
-                        }
-                        .size(130.dp)
-                        .glowShadow(
-                            color = Color.Black,
-                            alpha = if (isDark) 0.50f else 0.16f,
-                            blurRadius = if (isFront) 24.dp else 12.dp,
-                            offsetY = 8.dp,
-                            shape = CircleShape
-                        )
-                        .clip(CircleShape)
-                        .background(appColors.surface)
-                        .border(
-                            width = if (isFront) 2.dp else 1.2.dp,
-                            color = if (isFront) Glassmorphism.emeraldAccent
-                            else Color.White.copy(alpha = if (isDark) 0.12f else 0.20f),
-                            shape = CircleShape
-                        )
-                        .clickable {
-                            if (isFront) {
-                                haptics.light()
-                                onArtistClick(card.item.id)
-                            } else {
-                                haptics.light()
-                                glideTo(card.index)
+                key(itemKey(card.index, card.item)) {
+                    val isFront = abs(card.index - turn) < 0.45f
+                    Box(
+                        modifier = Modifier
+                            .zIndex(card.depth)
+                            .graphicsLayer {
+                                cameraDistance = 16f * density.density
+                                val bobY = if (isDragging) 0f else sin(bobProgressState.value.toDouble() + card.index * bobPhaseMultiplier).toFloat() * bobAmplitudePx
+                                translationX = card.x
+                                translationY = card.y + bobY
+                                scaleX = card.scale
+                                scaleY = card.scale
+                                rotationY = card.rotY
+                                rotationZ = card.rotZ
                             }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Person,
-                        contentDescription = null,
-                        tint = appColors.textSecondary.copy(alpha = 0.35f),
-                        modifier = Modifier.size(54.dp)
-                    )
-
-                    if (card.item.thumbnail != null) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(card.item.thumbnail.resize(width = 200))
-                            .crossfade(200)
-                            .build(),
-                            contentDescription = card.item.title,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop
-                        )
+                            .size(width = cardWidth, height = cardHeight)
+                            .glowShadow(
+                                color = Color.Black,
+                                alpha = if (isDark) 0.50f else if (isArtistMode) 0.16f else 0.18f,
+                                blurRadius = if (isFront) 24.dp else if (isArtistMode) 12.dp else 14.dp,
+                                offsetY = 8.dp,
+                                shape = cardShape
+                            )
+                            .clip(cardShape)
+                            .background(appColors.surface)
+                            .border(
+                                width = if (isArtistMode && isFront) 2.dp else 1.2.dp,
+                                color = if (isFront) {
+                                    if (isArtistMode) Glassmorphism.emeraldAccent
+                                    else Glassmorphism.emeraldAccent.copy(alpha = 0.50f)
+                                } else {
+                                    Color.White.copy(alpha = if (isDark) 0.12f else 0.20f)
+                                },
+                                shape = cardShape
+                            )
+                            .clickable {
+                                if (isFront) {
+                                    if (isArtistMode) haptics.light() else haptics.medium()
+                                    onCardClick(card.item)
+                                } else {
+                                    haptics.light()
+                                    glideTo(card.index)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        cardContent(card.item, isFront)
                     }
                 }
             }
         }
 
-        // Nombre del artista enfocado
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 32.dp, vertical = 4.dp),
-            contentAlignment = Alignment.Center
+        Spacer(modifier = Modifier.height(6.dp))
+        bottomBar(currentIndex, currentItem, glideTo)
+    }
+}
+
+@Composable
+private fun OrbitalBottomControlsCard(
+    currentIndex: Int,
+    itemCount: Int,
+    title: String,
+    subtitle: String,
+    playContentDescription: String,
+    onPlay: () -> Unit,
+    onPrev: () -> Unit,
+    onNext: () -> Unit
+) {
+    val appColors = LocalAppColors.current
+    val isDark = appColors.isDark
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (isDark) Color(0x991E1E22) else Color(0xE6F5F5F7))
+            .border(
+                width = 1.dp,
+                color = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f),
+                shape = RoundedCornerShape(16.dp)
+            )
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (isDark) Color(0x991E1E22) else Color(0xE6F5F5F7))
-                    .clickable {
-                        haptics.light()
-                        onArtistClick(currentArtist.id)
-                    }
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
+            IconButton(
+                onClick = onPrev,
+                enabled = currentIndex > 0,
+                modifier = Modifier.size(32.dp)
             ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBackIos,
+                    contentDescription = "Anterior",
+                    tint = if (currentIndex > 0) appColors.textPrimary else appColors.textSecondary.copy(alpha = 0.3f),
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = currentArtist.title,
+                    text = title,
                     color = appColors.textPrimary,
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = appColors.textSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .glowShadow(
+                        color = Glassmorphism.emeraldAccent,
+                        alpha = 0.38f,
+                        blurRadius = 10.dp,
+                        offsetY = 3.dp,
+                        shape = CircleShape
+                    )
+                    .clip(CircleShape)
+                    .background(Glassmorphism.emeraldAccent)
+                    .clickable(onClick = onPlay),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = playContentDescription,
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            IconButton(
+                onClick = onNext,
+                enabled = currentIndex < itemCount - 1,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForwardIos,
+                    contentDescription = "Siguiente",
+                    tint = if (currentIndex < itemCount - 1) appColors.textPrimary else appColors.textSecondary.copy(alpha = 0.3f),
+                    modifier = Modifier.size(16.dp)
+                )
             }
         }
     }
+}
+
+/**
+ * Carrusel 3D orbital tipo tornamesa inspirado en Carousel de bencho.dev / Flutter.
+ */
+@Composable
+fun BenchoCarousel(
+    songs: List<SongItem>,
+    onPlaySong: (SongItem, List<SongItem>) -> Unit,
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    isVideo: Boolean = false,
+    onSeeAll: (() -> Unit)? = null
+) {
+    val haptics = rememberAppHaptics()
+    val appColors = LocalAppColors.current
+    val context = LocalContext.current
+
+    BenchoOrbitalCarousel(
+        items = songs,
+        itemKey = { index, item -> "song_${item.id}_$index" },
+        headerTitle = title,
+        headerSeeAllText = if (onSeeAll != null) "Ver más" else null,
+        onSeeAll = onSeeAll,
+        orbitRadius = 115.dp,
+        leanHeight = 26.dp,
+        backScale = 0.68f,
+        pullDistance = 140.dp,
+        stageHeight = 240.dp,
+        cardWidth = 145.dp,
+        cardHeight = 200.dp,
+        cardShape = RoundedCornerShape(20.dp),
+        cardAngles = remember { listOf(-3.8f, 2.4f, -1.8f, 3.2f, 1.2f) },
+        bobDurationMs = 4800,
+        bobAmplitudePx = 10f,
+        bobPhaseMultiplier = 1.4,
+        onCardClick = { song -> onPlaySong(song, songs) },
+        cardContent = { song, isFront ->
+            Icon(
+                imageVector = Icons.Default.MusicNote,
+                contentDescription = null,
+                tint = appColors.textSecondary.copy(alpha = 0.35f),
+                modifier = Modifier.size(64.dp).align(Alignment.Center)
+            )
+            val thumbUrl = song.thumbnail
+            val req = remember(thumbUrl, context) {
+                ImageRequest.Builder(context)
+                    .data(thumbUrl.resize(width = 250))
+                    .crossfade(200)
+                    .build()
+            }
+            AsyncImage(
+                model = req,
+                contentDescription = song.title,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop
+            )
+            if (isVideo) {
+                Surface(
+                    color = Color(0xCC000000),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.padding(8.dp).align(Alignment.TopStart)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = Glassmorphism.emeraldAccent,
+                            modifier = Modifier.size(10.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "VIDEO",
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+            if (isFront) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.22f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(CircleShape)
+                            .background(Glassmorphism.emeraldAccent)
+                            .glowShadow(
+                                color = Glassmorphism.emeraldAccent,
+                                alpha = 0.45f,
+                                blurRadius = 14.dp,
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Reproducir",
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                }
+            }
+        },
+        bottomBar = { currentIndex, currentSong, glideTo ->
+            OrbitalBottomControlsCard(
+                currentIndex = currentIndex,
+                itemCount = songs.size,
+                title = currentSong.title,
+                subtitle = currentSong.artists.joinToString(", ") { it.name }.ifBlank { "Stream" },
+                playContentDescription = "Reproducir",
+                onPlay = {
+                    haptics.medium()
+                    onPlaySong(currentSong, songs)
+                },
+                onPrev = {
+                    if (currentIndex > 0) {
+                        haptics.light()
+                        glideTo(currentIndex - 1)
+                    }
+                },
+                onNext = {
+                    if (currentIndex < songs.size - 1) {
+                        haptics.light()
+                        glideTo(currentIndex + 1)
+                    }
+                }
+            )
+        },
+        modifier = modifier
+    )
+}
+
+/**
+ * Carrusel 3D orbital tipo tornamesa para Artistas recomendados.
+ */
+@Composable
+fun BenchoArtistCarousel(
+    artists: List<ArtistItem>,
+    onArtistClick: (String) -> Unit,
+    onSeeAllArtists: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: String? = null
+) {
+    val haptics = rememberAppHaptics()
+    val appColors = LocalAppColors.current
+    val isDark = appColors.isDark
+    val context = LocalContext.current
+
+    BenchoOrbitalCarousel(
+        items = artists,
+        itemKey = { index, item -> "artist_${item.id}_$index" },
+        headerTitle = title ?: "Artistas para ti",
+        headerSeeAllText = "Ver todo",
+        onSeeAll = onSeeAllArtists,
+        orbitRadius = 110.dp,
+        leanHeight = 24.dp,
+        backScale = 0.70f,
+        pullDistance = 150.dp,
+        stageHeight = 200.dp,
+        cardWidth = 130.dp,
+        cardHeight = 130.dp,
+        cardShape = CircleShape,
+        bobDurationMs = 5200,
+        bobAmplitudePx = 8f,
+        bobPhaseMultiplier = 1.3,
+        isArtistMode = true,
+        onCardClick = { artist -> onArtistClick(artist.id) },
+        cardContent = { artist, _ ->
+            Icon(
+                imageVector = Icons.Default.Person,
+                contentDescription = null,
+                tint = appColors.textSecondary.copy(alpha = 0.35f),
+                modifier = Modifier.size(54.dp)
+            )
+            val thumbUrl = artist.thumbnail
+            if (thumbUrl != null) {
+                val req = remember(thumbUrl, context) {
+                    ImageRequest.Builder(context)
+                        .data(thumbUrl.resize(width = 200))
+                        .crossfade(200)
+                        .build()
+                }
+                AsyncImage(
+                    model = req,
+                    contentDescription = artist.title,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            }
+        },
+        bottomBar = { _, currentArtist, _ ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 32.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isDark) Color(0x991E1E22) else Color(0xE6F5F5F7))
+                        .clickable {
+                            haptics.light()
+                            onArtistClick(currentArtist.id)
+                        }
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = currentArtist.title,
+                        color = appColors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        modifier = modifier
+    )
 }
 
 /**
@@ -759,387 +647,105 @@ fun BenchoAlbumCarousel(
     title: String? = null,
     onSeeAll: (() -> Unit)? = null
 ) {
-    if (albums.isEmpty()) return
-
-    val appColors = LocalAppColors.current
     val haptics = rememberAppHaptics()
-    val coroutineScope = rememberCoroutineScope()
-    val isDark = appColors.isDark
+    val appColors = LocalAppColors.current
+    val context = LocalContext.current
 
-    val turnAnim = remember { Animatable(0f) }
-    val maxTurn = (albums.size - 1).toFloat()
-    val cardAngles = remember { listOf(-3.8f, 2.4f, -1.8f, 3.2f, 1.2f) }
-
-    val infiniteTransition = rememberInfiniteTransition(label = "albumBob")
-    val bobProgress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(4800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "albumBobProgress"
-    )
-
-    val currentIndex = turnAnim.value.toInt().coerceIn(0, albums.size - 1)
-    val currentAlbum = albums[currentIndex]
-
-    fun glideTo(target: Int) {
-        val clamped = target.coerceIn(0, albums.size - 1).toFloat()
-        coroutineScope.launch {
-            turnAnim.animateTo(
-                targetValue = clamped,
-                animationSpec = tween(440, easing = FastOutSlowInEasing)
+    BenchoOrbitalCarousel(
+        items = albums,
+        itemKey = { index, item -> "album_${item.browseId}_$index" },
+        headerTitle = title,
+        headerSeeAllText = if (onSeeAll != null) "Ver más" else null,
+        onSeeAll = onSeeAll,
+        orbitRadius = 115.dp,
+        leanHeight = 26.dp,
+        backScale = 0.68f,
+        pullDistance = 140.dp,
+        stageHeight = 240.dp,
+        cardWidth = 145.dp,
+        cardHeight = 200.dp,
+        cardShape = RoundedCornerShape(20.dp),
+        cardAngles = remember { listOf(-3.8f, 2.4f, -1.8f, 3.2f, 1.2f) },
+        bobDurationMs = 4800,
+        bobAmplitudePx = 10f,
+        bobPhaseMultiplier = 1.4,
+        onCardClick = { album -> onAlbumClick(album.browseId) },
+        cardContent = { album, isFront ->
+            Icon(
+                imageVector = Icons.Default.MusicNote,
+                contentDescription = null,
+                tint = appColors.textSecondary.copy(alpha = 0.35f),
+                modifier = Modifier.size(64.dp).align(Alignment.Center)
             )
-        }
-    }
-
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp)
-    ) {
-        // Cabecera con título, contador y botón "Ver más"
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = title ?: "Álbumes y singles nuevos",
-                color = appColors.textPrimary,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = "${currentIndex + 1} de ${albums.size}",
-                color = appColors.textSecondary.copy(alpha = 0.7f),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            if (onSeeAll != null) {
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Ver más",
-                    color = Glassmorphism.emeraldAccent,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable {
-                            haptics.light()
-                            onSeeAll()
-                        }
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
-                )
+            val thumbUrl = album.thumbnail
+            val req = remember(thumbUrl, context) {
+                ImageRequest.Builder(context)
+                    .data(thumbUrl.resize(width = 250))
+                    .crossfade(200)
+                    .build()
             }
-        }
-
-        // Escenario del Carrusel 3D Orbital
-        val density = LocalDensity.current
-        val orbitPx = with(density) { 112.dp.toPx() }
-        val leanPx = with(density) { 26.dp.toPx() }
-        val backScale = 0.68f
-        val pullPx = with(density) { 150.dp.toPx() }
-
-        var isDragging by remember { mutableStateOf(false) }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(235.dp)
-                .pointerInput(albums.size) {
-                    var dragStartTurn = 0f
-                    var dragStartX = 0f
-                    var lastDragX = 0f
-                    var lastDragTime = 0L
-                    var velocity = 0f
-
-                    detectHorizontalDragGestures(
-                        onDragStart = { offset ->
-                            isDragging = true
-                            dragStartX = offset.x
-                            lastDragX = offset.x
-                            dragStartTurn = turnAnim.value
-                            lastDragTime = System.currentTimeMillis()
-                            velocity = 0f
-                        },
-                        onHorizontalDrag = { change, _ ->
-                            val now = System.currentTimeMillis()
-                            val dt = now - lastDragTime
-                            if (dt > 0) {
-                                val dx = change.position.x - lastDragX
-                                velocity = (dx / dt.toFloat()) * 1000f
-                                lastDragX = change.position.x
-                                lastDragTime = now
-                            }
-
-                            val totalDx = change.position.x - dragStartX
-                            val rawTurn = dragStartTurn - (totalDx / pullPx)
-                            val clampedTurn = when {
-                                rawTurn < 0f -> rawTurn * 0.28f
-                                rawTurn > maxTurn -> maxTurn + (rawTurn - maxTurn) * 0.28f
-                                else -> rawTurn
-                            }
-                            coroutineScope.launch {
-                                turnAnim.snapTo(clampedTurn)
-                            }
-                        },
-                        onDragEnd = {
-                            isDragging = false
-                            val carry = (-velocity / 750f).coerceIn(-2f, 2f)
-                            val target = (turnAnim.value + carry).toInt().coerceIn(0, albums.size - 1)
-                            haptics.tick()
-                            glideTo(target)
-                        },
-                        onDragCancel = {
-                            isDragging = false
-                            val target = turnAnim.value.toInt().coerceIn(0, albums.size - 1)
-                            glideTo(target)
-                        }
-                    )
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            val turn = turnAnim.value
-            val visibleCards = mutableListOf<RenderCard<AlbumItem>>()
-
-            for (i in albums.indices) {
-                val diff = i - turn
-                if (kotlin.math.abs(diff) > 2.3f) continue
-
-                val th = diff * ((2f * PI.toFloat()) / 5.0f)
-                val depth = ((cos(th) + 1.0f) / 2.0f).coerceIn(0f, 1f)
-
-                val x = sin(th) * orbitPx
-                val y = -(1.0f - depth) * leanPx
-                val s = backScale + (1.0f - backScale) * depth
-                val rotY = -sin(th) * 24.0f
-                val naturalAngle = cardAngles[i % cardAngles.size]
-                val bobY = if (isDragging) 0f else sin(bobProgress.toDouble() + i * 1.3).toFloat() * 10f
-                val bobAngle = if (isDragging) 0f else cos(bobProgress.toDouble() + i * 1.3).toFloat() * 1.2f
-
-                visibleCards.add(
-                    RenderCard(
-                        index = i,
-                        item = albums[i],
-                        x = x,
-                        y = y + bobY,
-                        scale = s,
-                        rotY = rotY,
-                        rotZ = naturalAngle + bobAngle,
-                        depth = depth
-                    )
-                )
-            }
-
-            visibleCards.sortBy { it.depth }
-
-            visibleCards.forEach { card ->
-                val isFront = kotlin.math.abs(card.index - turn) < 0.45f
-                val context = LocalContext.current
-
+            AsyncImage(
+                model = req,
+                contentDescription = album.title,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop
+            )
+            if (isFront) {
                 Box(
                     modifier = Modifier
-                        .graphicsLayer {
-                            cameraDistance = 16f * density.density
-                            translationX = card.x
-                            translationY = card.y
-                            scaleX = card.scale
-                            scaleY = card.scale
-                            rotationY = card.rotY
-                            rotationZ = card.rotZ
-                        }
-                        .size(width = 150.dp, height = 195.dp)
-                        .glowShadow(
-                            color = Color.Black,
-                            alpha = if (isDark) 0.50f else 0.18f,
-                            blurRadius = if (isFront) 24.dp else 14.dp,
-                            offsetY = 8.dp,
-                            shape = RoundedCornerShape(20.dp)
-                        )
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(appColors.surface)
-                        .border(
-                            width = 1.2.dp,
-                            color = if (isFront) Glassmorphism.emeraldAccent.copy(alpha = 0.50f)
-                            else Color.White.copy(alpha = if (isDark) 0.12f else 0.20f),
-                            shape = RoundedCornerShape(20.dp)
-                        )
-                        .clickable {
-                            if (isFront) {
-                                haptics.medium()
-                                onAlbumClick(card.item.browseId)
-                            } else {
-                                haptics.light()
-                                glideTo(card.index)
-                            }
-                        }
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.22f)),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.MusicNote,
-                        contentDescription = null,
-                        tint = appColors.textSecondary.copy(alpha = 0.35f),
+                    Box(
                         modifier = Modifier
-                            .size(64.dp)
-                            .align(Alignment.Center)
-                    )
-
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(card.item.thumbnail.resize(width = 280))
-                            .crossfade(200)
-                            .build(),
-                        contentDescription = card.item.title,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
-                    )
-
-                    // Overlay con botón de Ver/Explorar álbum sobre la tarjeta frontal
-                    if (isFront) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.22f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .background(Glassmorphism.emeraldAccent)
-                                    .glowShadow(
-                                        color = Glassmorphism.emeraldAccent,
-                                        alpha = 0.45f,
-                                        blurRadius = 14.dp,
-                                        shape = CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = "Ver álbum",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                        }
+                            .size(46.dp)
+                            .clip(CircleShape)
+                            .background(Glassmorphism.emeraldAccent)
+                            .glowShadow(
+                                color = Glassmorphism.emeraldAccent,
+                                alpha = 0.45f,
+                                blurRadius = 14.dp,
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Ver álbum",
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp)
+                        )
                     }
                 }
             }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        // Tarjeta de Información y Controles del Álbum Frontal
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(if (isDark) Color(0x991E1E22) else Color(0xE6F5F5F7))
-                .border(
-                    width = 1.dp,
-                    color = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f),
-                    shape = RoundedCornerShape(16.dp)
-                )
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = {
-                        if (currentIndex > 0) {
-                            haptics.light()
-                            glideTo(currentIndex - 1)
-                        }
-                    },
-                    enabled = currentIndex > 0,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBackIos,
-                        contentDescription = "Anterior",
-                        tint = if (currentIndex > 0) appColors.textPrimary else appColors.textSecondary.copy(alpha = 0.3f),
-                        modifier = Modifier.size(16.dp)
-                    )
+        },
+        bottomBar = { currentIndex, currentAlbum, glideTo ->
+            OrbitalBottomControlsCard(
+                currentIndex = currentIndex,
+                itemCount = albums.size,
+                title = currentAlbum.title,
+                subtitle = currentAlbum.artists?.joinToString(", ") { it.name }?.ifBlank { null }
+                    ?: (currentAlbum.year?.toString() ?: "Álbum"),
+                playContentDescription = "Ver álbum",
+                onPlay = {
+                    haptics.medium()
+                    onAlbumClick(currentAlbum.browseId)
+                },
+                onPrev = {
+                    if (currentIndex > 0) {
+                        haptics.light()
+                        glideTo(currentIndex - 1)
+                    }
+                },
+                onNext = {
+                    if (currentIndex < albums.size - 1) {
+                        haptics.light()
+                        glideTo(currentIndex + 1)
+                    }
                 }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = currentAlbum.title,
-                        color = appColors.textPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = currentAlbum.artists?.joinToString(", ") { it.name }?.ifBlank { null }
-                            ?: (currentAlbum.year?.toString() ?: "Álbum"),
-                        color = appColors.textSecondary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .glowShadow(
-                            color = Glassmorphism.emeraldAccent,
-                            alpha = 0.38f,
-                            blurRadius = 10.dp,
-                            offsetY = 3.dp,
-                            shape = CircleShape
-                        )
-                        .clip(CircleShape)
-                        .background(Glassmorphism.emeraldAccent)
-                        .clickable {
-                            haptics.medium()
-                            onAlbumClick(currentAlbum.browseId)
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "Ver álbum",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                IconButton(
-                    onClick = {
-                        if (currentIndex < albums.size - 1) {
-                            haptics.light()
-                            glideTo(currentIndex + 1)
-                        }
-                    },
-                    enabled = currentIndex < albums.size - 1,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForwardIos,
-                        contentDescription = "Siguiente",
-                        tint = if (currentIndex < albums.size - 1) appColors.textPrimary else appColors.textSecondary.copy(alpha = 0.3f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-        }
-    }
+            )
+        },
+        modifier = modifier
+    )
 }
-

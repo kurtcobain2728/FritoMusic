@@ -67,7 +67,6 @@ import com.music.innertube.pages.SearchSummary
 import com.music.innertube.pages.SearchSummaryPage
 import io.ktor.client.call.body
 import io.ktor.client.statement.bodyAsText
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -777,7 +776,6 @@ object YouTube {
     }
 
     suspend fun library(browseId: String, tabIndex: Int = 0): Result<LibraryPage> {
-        println("[UPLOAD_DEBUG] library() called with browseId=$browseId, tabIndex=$tabIndex")
         return runCatching {
             val response = innerTube.browse(
                 client = WEB_REMIX,
@@ -787,20 +785,6 @@ object YouTube {
 
             val tabs = response.contents?.singleColumnBrowseResultsRenderer?.tabs
                 ?: response.contents?.twoColumnBrowseResultsRenderer?.tabs?.filterNotNull()
-            println("[UPLOAD_DEBUG] tabs count: ${tabs?.size ?: 0}")
-
-            // Debug: log the structure for uploaded songs browseId
-            if (browseId == "FEmusic_library_privately_owned_tracks") {
-                println("[UPLOAD_DEBUG] Raw response.contents: ${response.contents}")
-                tabs?.forEachIndexed { idx, tab ->
-                    println("[UPLOAD_DEBUG] Tab $idx: tabRenderer.content null? ${tab.tabRenderer.content == null}")
-                    println("[UPLOAD_DEBUG] Tab $idx: sectionListRenderer null? ${tab.tabRenderer.content?.sectionListRenderer == null}")
-                    println("[UPLOAD_DEBUG] Tab $idx: sectionListRenderer.contents size: ${tab.tabRenderer.content?.sectionListRenderer?.contents?.size ?: 0}")
-                    tab.tabRenderer.content?.sectionListRenderer?.contents?.forEachIndexed { cIdx, content ->
-                        println("[UPLOAD_DEBUG] Tab $idx Content $cIdx: gridRenderer=${content.gridRenderer != null}, musicShelfRenderer=${content.musicShelfRenderer != null}")
-                    }
-                }
-            }
 
             val allContents = if (tabs != null && tabs.size > tabIndex) {
                 tabs[tabIndex].tabRenderer.content?.sectionListRenderer?.contents
@@ -837,9 +821,6 @@ object YouTube {
                 items = parsedItems,
                 continuation = continuationToken
             )
-        }.onFailure { e ->
-            println("[UPLOAD_DEBUG] library() EXCEPTION for browseId=$browseId: ${e::class.simpleName}: ${e.message}")
-            e.printStackTrace()
         }
     }
 
@@ -1038,7 +1019,6 @@ object YouTube {
                 else -> null
             }
         } catch (e: Exception) {
-            println("Error converting chart item: ${e.message}\n${Json.encodeToString(renderer)}")
             null
         }
     }
@@ -1085,7 +1065,6 @@ object YouTube {
                 else -> null
             }
         } catch (e: Exception) {
-            println("Error converting two row item: ${e.message}\n${Json.encodeToString(renderer)}")
             null
         }
     }
@@ -1152,9 +1131,8 @@ object YouTube {
         innerTube.moveSongPlaylist(WEB_REMIX, playlistId, setVideoId, successorSetVideoId)
     }
 
-    fun createPlaylist(title: String, videoIds: List<String>? = null) = runBlocking {
+    suspend fun createPlaylist(title: String, videoIds: List<String>? = null): String? =
         innerTube.createPlaylist(WEB_REMIX, title, videoIds).body<CreatePlaylistResponse>().playlistId
-    }
 
     suspend fun renamePlaylist(playlistId: String, name: String) = runCatching {
         innerTube.renamePlaylist(WEB_REMIX, playlistId, name)
@@ -1447,7 +1425,7 @@ object YouTube {
 
     const val MAX_GET_QUEUE_SIZE = 1000
 
-    private val VISITOR_DATA_REGEX = Regex("^Cg[t|s]")
+    private val VISITOR_DATA_REGEX = Regex("^Cg[ts]")
 
     fun getNewPipeStreamUrls(videoId: String): List<Pair<Int, String>> {
         return NewPipeExtractor.newPipePlayer(videoId)

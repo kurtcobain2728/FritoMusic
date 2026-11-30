@@ -85,7 +85,7 @@ fun StreamScreen(
     val accountName by YouTubeLoginManager.accountName.collectAsState()
     val accountEmail by YouTubeLoginManager.accountEmail.collectAsState()
 
-    var searchQuery by remember { mutableStateOf("") }
+    val searchQuery by streamViewModel.searchQuery.collectAsState()
     var selectedTab by remember { mutableStateOf(StreamTab.CANCIONES) }
     var showLogoutModal by remember { mutableStateOf(false) }
 
@@ -96,9 +96,9 @@ fun StreamScreen(
             if (accountAvatar.isEmpty() || accountName.isEmpty()) {
                 YouTubeLoginManager.fetchAccountInfo()
             }
-            // Al tener sesión activa, si aún no hay contenido o acabamos de entrar, refrescar el home
+            // Al tener sesión activa, si aún no hay contenido, cargar el home bajo demanda
             if (streamViewModel.homeShelves.value.size < 2) {
-                streamViewModel.loadHomeContent(forceRefresh = true)
+                streamViewModel.loadHomeContent(forceRefresh = false)
             }
         }
     }
@@ -229,8 +229,7 @@ fun StreamScreen(
             // Search Bar
             OutlinedTextField(
                 value = searchQuery,
-                onValueChange = { 
-                    searchQuery = it
+                onValueChange = {
                     streamViewModel.search(it)
                 },
                 modifier = Modifier
@@ -258,8 +257,7 @@ fun StreamScreen(
                                 .size(20.dp)
                                 .clip(CircleShape)
                                 .background(Color(0xFF333333))
-                                .clickable { 
-                                    searchQuery = "" 
+                                .clickable {
                                     streamViewModel.clearSearch()
                                 },
                             contentAlignment = Alignment.Center
@@ -277,8 +275,8 @@ fun StreamScreen(
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = appColors.textPrimary,
                     unfocusedTextColor = appColors.textPrimary,
-                    focusedContainerColor = Color(0xFF1A1A1A),
-                    unfocusedContainerColor = Color(0xFF1A1A1A),
+                    focusedContainerColor = appColors.surface,
+                    unfocusedContainerColor = appColors.surface,
                     unfocusedBorderColor = Color.Transparent,
                     focusedBorderColor = Color.Transparent
                 ),
@@ -331,9 +329,16 @@ fun StreamScreen(
                                 modifier = Modifier.padding(16.dp)
                             )
                             Button(
-                                onClick = { streamViewModel.search(searchQuery) },
+                                onClick = {
+                                    if (searchQuery.length >= 2) {
+                                        streamViewModel.search(searchQuery)
+                                    } else {
+                                        streamViewModel.loadHomeContent(forceRefresh = true)
+                                    }
+                                },
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFF1DB954)
+                                    containerColor = appColors.accent,
+                                    contentColor = com.frito.music.ui.theme.textColorForBackground(appColors.accent)
                                 )
                             ) {
                                 Text("Reintentar")

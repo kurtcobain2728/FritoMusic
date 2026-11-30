@@ -24,9 +24,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import android.util.Log
+import com.frito.music.data.network.yt.PlaybackHttpClient
 import okhttp3.Headers.Companion.toHeaders
-import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Collections
@@ -158,9 +159,11 @@ class PoTokenWebView private constructor(
     @JavascriptInterface
     fun onRunBotguardResult(botguardResponse: String) {
         Log.d(TAG, "botguardResponse: $botguardResponse")
+        val quotedKey = JSONObject.quote(REQUEST_KEY)
+        val quotedResp = JSONObject.quote(botguardResponse)
         makeBotguardServiceRequest(
             "https://www.youtube.com/api/jnn/v1/GenerateIT",
-            "[ \"$REQUEST_KEY\", \"$botguardResponse\" ]",
+            "[ $quotedKey, $quotedResp ]",
         ) { responseBody ->
             Log.d(TAG, "GenerateIT response: $responseBody")
             try {
@@ -226,18 +229,19 @@ class PoTokenWebView private constructor(
                 addPoTokenEmitter(reqId, cont)
                 cont.invokeOnCancellation { popPoTokenContinuation(reqId) }
 
+                val quotedId = JSONObject.quote(identifier)
                 webView.evaluateJavascript(
                     """try {
-                        identifier = "$identifier"
-                        u8Identifier = ${stringToU8(identifier)}
+                        const identifier = $quotedId;
+                        const u8Identifier = ${stringToU8(identifier)};
                         obtainPoToken(u8Identifier).then(function(poTokenU8) {
-                            poTokenU8String = poTokenU8.join(",")
-                            $JS_INTERFACE.onObtainPoTokenResult($reqId, identifier, poTokenU8String)
+                            const poTokenU8String = poTokenU8.join(",");
+                            $JS_INTERFACE.onObtainPoTokenResult($reqId, identifier, poTokenU8String);
                         }).catch(function(error) {
-                            $JS_INTERFACE.onObtainPoTokenError($reqId, identifier, error + "\n" + (error.stack || ''))
-                        })
+                            $JS_INTERFACE.onObtainPoTokenError($reqId, identifier, error + "\n" + (error.stack || ''));
+                        });
                     } catch (error) {
-                        $JS_INTERFACE.onObtainPoTokenError($reqId, identifier, error + "\n" + error.stack)
+                        $JS_INTERFACE.onObtainPoTokenError($reqId, $quotedId, error + "\n" + error.stack);
                     }""",
                     null
                 )
@@ -276,11 +280,12 @@ class PoTokenWebView private constructor(
         return poTokenContinuations.remove(reqId)
     }
 
-    private fun popAllPoTokenContinuations(): Map<Int, Continuation<String>> {
-        val result = poTokenContinuations.toMap()
-        poTokenContinuations.clear()
-        return result
-    }
+    private fun popAllPoTokenContinuations(): Map<Int, Continuation<String>> =
+        synchronized(poTokenContinuations) {
+            val result = poTokenContinuations.toMap()
+            poTokenContinuations.clear()
+            result
+        }
 
     private fun makeBotguardServiceRequest(
         url: String,
@@ -300,18 +305,18 @@ class PoTokenWebView private constructor(
                     ).toHeaders()
                 )
                 .url(url)
-            val response = withContext(Dispatchers.IO) {
-                httpClient.newCall(requestBuilder.build()).execute()
-            }
-            val httpCode = response.code
-            if (httpCode != 200) {
-                onInitializationErrorCloseAndCancel(PoTokenException("Invalid response code: $httpCode"))
-            } else {
-                val body = withContext(Dispatchers.IO) {
-                    response.body!!.string()
+            val bodyResult = withContext(Dispatchers.IO) {
+                PlaybackHttpClient.client.newCall(requestBuilder.build()).execute().use { response ->
+                    val httpCode = response.code
+                    if (httpCode != 200) {
+                        Result.failure(PoTokenException("Invalid response code: $httpCode"))
+                    } else {
+                        Result.success(response.body.string())
+                    }
                 }
-                handleResponseBody(body)
             }
+            bodyResult.onSuccess { handleResponseBody(it) }
+                .onFailure { onInitializationErrorCloseAndCancel(it) }
         }
     }
 
@@ -350,24 +355,21 @@ class PoTokenWebView private constructor(
         private const val GOOGLE_API_KEY = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw"
         private const val REQUEST_KEY = "O43z0dpjhgX20SCx4KAo"
         private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.3"
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val JS_INTERFACE = "PoTokenWebView"
         private const val GENERATE_TIMEOUT_MS = 10_000L
-
-        private val httpClient = OkHttpClient.Builder()
-            .proxy(YouTube.proxy)
-            .build()
+        private const val INIT_TIMEOUT_MS = 15_000L
 
         suspend fun getNewPoTokenGenerator(context: Context): PoTokenWebView {
-            return withContext(Dispatchers.Main) {
-                suspendCancellableCoroutine { cont ->
-                    val potWv = PoTokenWebView(context, cont)
-                    // Si la coroutine esperando el generador se cancela (p. ej. la
-                    // carrera de clientes aborta), cerrar el WebView para no filtrarlo.
-                    cont.invokeOnCancellation {
-                        runCatching { potWv.close() }
+            return withTimeout(INIT_TIMEOUT_MS) {
+                withContext(Dispatchers.Main) {
+                    suspendCancellableCoroutine { cont ->
+                        val potWv = PoTokenWebView(context, cont)
+                        cont.invokeOnCancellation {
+                            runCatching { potWv.close() }
+                        }
+                        potWv.loadHtmlAndObtainBotguard()
                     }
-                    potWv.loadHtmlAndObtainBotguard()
                 }
             }
         }

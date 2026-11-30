@@ -6,6 +6,7 @@ import com.frito.music.data.network.yt.YouTubeRepository
 import com.music.innertube.models.ArtistItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,8 +23,11 @@ object SubscriptionsManager {
     private const val PREFS_NAME = "frito_subscriptions"
     private const val KEY_SUBSCRIPTIONS = "saved_subscriptions"
 
+    @Volatile
     private var prefs: SharedPreferences? = null
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val stateLock = Any()
 
     private val _subscribedArtists = MutableStateFlow<List<ArtistItem>>(emptyList())
     val subscribedArtists: StateFlow<List<ArtistItem>> = _subscribedArtists.asStateFlow()
@@ -31,7 +35,9 @@ object SubscriptionsManager {
     private val _subscribedChannelIds = MutableStateFlow<Set<String>>(emptySet())
     val subscribedChannelIds: StateFlow<Set<String>> = _subscribedChannelIds.asStateFlow()
 
+    @Synchronized
     fun init(context: Context) {
+        if (prefs != null) return
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         loadSubscriptions()
         if (YouTubeLoginManager.isLoggedIn.value) {
@@ -52,8 +58,8 @@ object SubscriptionsManager {
                 val obj = jsonArray.getJSONObject(i)
                 val id = obj.optString("id")
                 val title = obj.optString("title")
-                val thumbnail = if (obj.has("thumbnail")) obj.getString("thumbnail").takeIf { it.isNotBlank() } else null
-                val channelId = if (obj.has("channelId")) obj.getString("channelId").takeIf { it.isNotBlank() } else null
+                val thumbnail = obj.optString("thumbnail", "").takeIf { it.isNotBlank() && it != "null" }
+                val channelId = obj.optString("channelId", "").takeIf { it.isNotBlank() && it != "null" }
 
                 if (id.isNotBlank() || !channelId.isNullOrBlank()) {
                     val finalId = if (id.isNotBlank()) id else channelId!!
@@ -72,37 +78,42 @@ object SubscriptionsManager {
                     }
                 }
             }
-            _subscribedArtists.value = list
-            _subscribedChannelIds.value = ids
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-    }
-
-    private fun saveSubscriptions() {
-        try {
-            val jsonArray = JSONArray()
-            _subscribedArtists.value.forEach { artist ->
-                val obj = JSONObject()
-                obj.put("id", artist.id)
-                obj.put("title", artist.title)
-                artist.thumbnail?.let { obj.put("thumbnail", it) }
-                artist.channelId?.let { obj.put("channelId", it) }
-                jsonArray.put(obj)
+            synchronized(stateLock) {
+                _subscribedArtists.value = list
+                _subscribedChannelIds.value = ids
             }
-            prefs?.edit()?.putString(KEY_SUBSCRIPTIONS, jsonArray.toString())?.apply()
         } catch (e: Exception) {
             e.printStackTrace()
         }
     }
 
-    private fun updateIdsSet(list: List<ArtistItem>) {
+    private fun saveSubscriptions(snapshot: List<ArtistItem>) {
+        val sp = prefs ?: return
+        saveScope.launch {
+            try {
+                val jsonArray = JSONArray()
+                snapshot.forEach { artist ->
+                    val obj = JSONObject()
+                    obj.put("id", artist.id)
+                    obj.put("title", artist.title)
+                    artist.thumbnail?.let { obj.put("thumbnail", it) }
+                    artist.channelId?.let { obj.put("channelId", it) }
+                    jsonArray.put(obj)
+                }
+                sp.edit().putString(KEY_SUBSCRIPTIONS, jsonArray.toString()).apply()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+    }
+
+    private fun buildIdsSet(list: List<ArtistItem>): Set<String> {
         val ids = mutableSetOf<String>()
         list.forEach { artist ->
             if (artist.id.isNotBlank()) ids.add(artist.id)
             if (!artist.channelId.isNullOrBlank()) ids.add(artist.channelId!!)
         }
-        _subscribedChannelIds.value = ids
+        return ids
     }
 
     fun isSubscribed(artistId: String?, channelId: String? = null): Boolean {
@@ -115,33 +126,37 @@ object SubscriptionsManager {
     fun toggleSubscription(artist: ArtistItem): Boolean {
         if (artist.id.isBlank() && artist.channelId.isNullOrBlank()) return false
 
-        val current = _subscribedArtists.value.toMutableList()
-        val targetId = artist.id
-        val targetChannelId = artist.channelId
+        val isNowSubscribed: Boolean
+        val snapshot: List<ArtistItem>
+        synchronized(stateLock) {
+            val current = _subscribedArtists.value.toMutableList()
+            val targetId = artist.id
+            val targetChannelId = artist.channelId
 
-        val existingIndex = current.indexOfFirst { local ->
-            (targetId.isNotBlank() && (local.id == targetId || local.channelId == targetId)) ||
-            (!targetChannelId.isNullOrBlank() && (local.id == targetChannelId || local.channelId == targetChannelId))
-        }
-
-        val isNowSubscribed = if (existingIndex >= 0) {
-            current.removeAt(existingIndex)
-            false
-        } else {
-            val toAdd = if (artist.channelId.isNullOrBlank()) {
-                artist.copy(channelId = artist.id)
-            } else {
-                artist
+            val existingIndex = current.indexOfFirst { local ->
+                (targetId.isNotBlank() && (local.id == targetId || local.channelId == targetId)) ||
+                    (!targetChannelId.isNullOrBlank() && (local.id == targetChannelId || local.channelId == targetChannelId))
             }
-            current.add(0, toAdd)
-            true
+
+            isNowSubscribed = if (existingIndex >= 0) {
+                current.removeAt(existingIndex)
+                false
+            } else {
+                val toAdd = if (artist.channelId.isNullOrBlank()) {
+                    artist.copy(channelId = artist.id)
+                } else {
+                    artist
+                }
+                current.add(0, toAdd)
+                true
+            }
+
+            snapshot = current.toList()
+            _subscribedArtists.value = snapshot
+            _subscribedChannelIds.value = buildIdsSet(snapshot)
         }
+        saveSubscriptions(snapshot)
 
-        _subscribedArtists.value = current
-        updateIdsSet(current)
-        saveSubscriptions()
-
-        // Sincronización remota en segundo plano si está logueado a YouTube (no bloquea ni revierte lo local)
         if (YouTubeLoginManager.isLoggedIn.value) {
             scope.launch {
                 try {
@@ -175,24 +190,37 @@ object SubscriptionsManager {
 
     fun removeSubscription(artistId: String) {
         if (artistId.isBlank()) return
-        val current = _subscribedArtists.value.toMutableList()
-        val removed = current.removeAll { local ->
-            local.id == artistId || local.channelId == artistId
+        var storedChannelId: String? = null
+        val snapshot: List<ArtistItem>?
+        synchronized(stateLock) {
+            val current = _subscribedArtists.value.toMutableList()
+            val match = current.firstOrNull { local ->
+                local.id == artistId || local.channelId == artistId
+            }
+            storedChannelId = match?.channelId?.takeIf { it.isNotBlank() }
+            val removed = current.removeAll { local ->
+                local.id == artistId || local.channelId == artistId
+            }
+            snapshot = if (removed) {
+                val next = current.toList()
+                _subscribedArtists.value = next
+                _subscribedChannelIds.value = buildIdsSet(next)
+                next
+            } else null
         }
-        if (removed) {
-            _subscribedArtists.value = current
-            updateIdsSet(current)
-            saveSubscriptions()
+        if (snapshot != null) {
+            saveSubscriptions(snapshot)
 
             if (YouTubeLoginManager.isLoggedIn.value) {
                 scope.launch {
                     try {
-                        val validChannelId = if (artistId.startsWith("UC")) {
-                            artistId
+                        val candidateId = storedChannelId ?: artistId
+                        val validChannelId = if (candidateId.startsWith("UC")) {
+                            candidateId
                         } else {
                             runCatching {
                                 com.music.innertube.YouTube.artist(artistId).getOrNull()?.artist?.channelId
-                            }.getOrNull()?.takeIf { it.startsWith("UC") } ?: artistId
+                            }.getOrNull()?.takeIf { it.startsWith("UC") } ?: candidateId
                         }
                         YouTubeRepository.unsubscribeChannel(validChannelId)
                     } catch (e: Exception) {
@@ -210,24 +238,30 @@ object SubscriptionsManager {
             result.onSuccess { remoteArtists ->
                 android.util.Log.d("SubscriptionsManager", "Sincronizados ${remoteArtists.size} artistas remotos desde YouTube")
                 if (remoteArtists.isNotEmpty()) {
-                    val current = _subscribedArtists.value.toMutableList()
-                    var changed = false
-                    remoteArtists.forEach { remote ->
-                        val exists = current.any { local ->
-                            local.id == remote.id ||
-                            (!local.channelId.isNullOrBlank() && local.channelId == remote.channelId) ||
-                            (!local.channelId.isNullOrBlank() && local.channelId == remote.id) ||
-                            (!remote.channelId.isNullOrBlank() && local.id == remote.channelId)
+                    val snapshotToSave: List<ArtistItem>? = synchronized(stateLock) {
+                        val current = _subscribedArtists.value.toMutableList()
+                        var changed = false
+                        remoteArtists.forEach { remote ->
+                            val exists = current.any { local ->
+                                local.id == remote.id ||
+                                    (!local.channelId.isNullOrBlank() && local.channelId == remote.channelId) ||
+                                    (!local.channelId.isNullOrBlank() && local.channelId == remote.id) ||
+                                    (!remote.channelId.isNullOrBlank() && local.id == remote.channelId)
+                            }
+                            if (!exists) {
+                                current.add(remote)
+                                changed = true
+                            }
                         }
-                        if (!exists) {
-                            current.add(remote)
-                            changed = true
-                        }
+                        if (changed) {
+                            val next = current.toList()
+                            _subscribedArtists.value = next
+                            _subscribedChannelIds.value = buildIdsSet(next)
+                            next
+                        } else null
                     }
-                    if (changed || current.size != _subscribedArtists.value.size) {
-                        _subscribedArtists.value = current
-                        updateIdsSet(current)
-                        saveSubscriptions()
+                    if (snapshotToSave != null) {
+                        saveSubscriptions(snapshotToSave)
                     }
                 }
             }.onFailure {

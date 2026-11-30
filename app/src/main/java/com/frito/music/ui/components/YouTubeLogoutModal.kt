@@ -34,7 +34,7 @@ fun YouTubeLogoutModal(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF222222),
+        containerColor = appColors.surface,
         contentColor = appColors.textPrimary,
         dragHandle = {
             Box(
@@ -42,7 +42,7 @@ fun YouTubeLogoutModal(
                     .padding(top = 12.dp, bottom = 8.dp)
                     .size(40.dp, 4.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(Color(0xFF555555))
+                    .background(appColors.textSecondary.copy(alpha = 0.35f))
             )
         }
     ) {
@@ -140,7 +140,7 @@ fun YouTubeLogoutModal(
             Button(
                 onClick = onDismiss,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF333333)
+                    containerColor = appColors.textPrimary.copy(alpha = 0.08f)
                 ),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier

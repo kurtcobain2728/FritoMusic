@@ -40,10 +40,10 @@ import com.frito.music.service.PlaylistMigratorService
 import com.frito.music.ui.theme.Glassmorphism
 import com.frito.music.ui.theme.LocalAppColors
 import com.frito.music.ui.theme.rememberAppHaptics
+import com.frito.music.ui.viewmodels.MigrationUiState
 import com.frito.music.ui.viewmodels.OnlineLibraryViewModel
-import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PlaylistMigrateScreen(
     onlineLibraryViewModel: OnlineLibraryViewModel?,
@@ -55,19 +55,21 @@ fun PlaylistMigrateScreen(
     val context = LocalContext.current
     val appColors = LocalAppColors.current
     val haptics = rememberAppHaptics()
-    val scope = rememberCoroutineScope()
     val isYtLoggedIn by YouTubeLoginManager.isLoggedIn.collectAsState()
 
-    var urlText by remember { mutableStateOf("") }
-    var isAnalyzing by remember { mutableStateOf(false) }
-    var isMigrating by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    var parsedPlaylist by remember { mutableStateOf<MigratedPlaylist?>(null) }
+    val migrationState by (onlineLibraryViewModel?.migrationState?.collectAsState()
+        ?: remember { mutableStateOf(MigrationUiState()) })
 
-    var progressCurrent by remember { mutableIntStateOf(0) }
-    var progressTotal by remember { mutableIntStateOf(0) }
-    var currentSongProgress by remember { mutableStateOf("") }
-    var showSuccessDialog by remember { mutableStateOf(false) }
+    val urlText = migrationState.url
+    val isAnalyzing = migrationState.isAnalyzing
+    val isMigrating = migrationState.isMigrating
+    val errorMessage = migrationState.errorMessage
+    val parsedPlaylist = migrationState.parsedPlaylist
+    val progressCurrent = migrationState.progressCurrent
+    val progressTotal = migrationState.progressTotal
+    val currentSongProgress = migrationState.currentSongProgress
+    val showSuccessDialog = migrationState.showSuccessDialog
+
     var showLoginPromptDialog by remember { mutableStateOf(false) }
 
     val onPasteFromClipboard = {
@@ -80,8 +82,7 @@ fun PlaylistMigrateScreen(
             val item = clipboard.primaryClip?.getItemAt(0)
             val text = item?.text?.toString()?.trim()
             if (!text.isNullOrBlank()) {
-                urlText = text
-                errorMessage = null
+                onlineLibraryViewModel?.updateMigrationUrl(text)
             }
         }
     }
@@ -89,73 +90,17 @@ fun PlaylistMigrateScreen(
     val onAnalyzeUrl = {
         if (urlText.isNotBlank() && !isAnalyzing) {
             haptics.medium()
-            isAnalyzing = true
-            errorMessage = null
-            parsedPlaylist = null
-
-            scope.launch {
-                try {
-                    val result = PlaylistMigratorService.parsePlaylistUrl(urlText)
-                    parsedPlaylist = result
-                } catch (e: Exception) {
-                    errorMessage = e.message ?: "Error al analizar el enlace de la lista."
-                } finally {
-                    isAnalyzing = false
-                }
-            }
+            onlineLibraryViewModel?.analyzeMigrationUrl()
         }
     }
 
     val onStartMigration: () -> Unit = {
-        val playlist = parsedPlaylist
-        if (playlist != null && !isMigrating) {
+        if (parsedPlaylist != null && !isMigrating) {
             if (!isYtLoggedIn) {
                 showLoginPromptDialog = true
             } else {
                 haptics.medium()
-                isMigrating = true
-                progressCurrent = 0
-                progressTotal = playlist.tracks.size
-                currentSongProgress = "Buscando canciones en YouTube Music..."
-
-                scope.launch {
-                    try {
-                        PlaylistMigratorService.resolveTracksWithYouTube(playlist) { cur, tot, song ->
-                            progressCurrent = cur
-                            progressTotal = tot
-                            currentSongProgress = song
-                        }
-
-                        currentSongProgress = "Creando lista en tu cuenta de YouTube Music..."
-                        val createdId = PlaylistMigratorService.syncToYouTubeAccount(playlist)
-
-                        val cover = playlist.coverUrl ?: playlist.tracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
-                            ?: "https://i.ytimg.com/vi/${playlist.tracks.firstOrNull { it.resolvedVideoId != null }?.resolvedVideoId}/hqdefault.jpg"
-
-                        val newPlaylistItem = com.music.innertube.models.PlaylistItem(
-                            id = createdId,
-                            title = playlist.title,
-                            author = com.music.innertube.models.Artist(name = "Tú", id = null),
-                            songCountText = "${playlist.tracks.count { it.resolvedVideoId != null }} canciones",
-                            thumbnail = cover,
-                            playEndpoint = com.music.innertube.models.WatchEndpoint(playlistId = createdId),
-                            shuffleEndpoint = com.music.innertube.models.WatchEndpoint(playlistId = createdId),
-                            radioEndpoint = null,
-                            isEditable = true
-                        )
-                        onlineLibraryViewModel?.injectCreatedPlaylist(newPlaylistItem)
-                        streamViewModel?.injectCreatedPlaylist(newPlaylistItem)
-
-                        onlineLibraryViewModel?.loadOnlinePlaylists()
-                        onlineLibraryViewModel?.loadLikedSongs()
-                        streamViewModel?.loadUserPlaylists()
-                        showSuccessDialog = true
-                    } catch (e: Exception) {
-                        errorMessage = e.message ?: "Error al migrar la lista de reproducción."
-                    } finally {
-                        isMigrating = false
-                    }
-                }
+                onlineLibraryViewModel?.startPlaylistMigration(streamViewModel)
             }
         }
     }
@@ -260,9 +205,10 @@ fun PlaylistMigrateScreen(
                             lineHeight = 18.sp
                         )
 
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             PlatformBadge("Spotify", Color(0xFF1DB954))
                             PlatformBadge("Apple", Color(0xFFFA243C))
@@ -302,8 +248,7 @@ fun PlaylistMigrateScreen(
                     TextField(
                         value = urlText,
                         onValueChange = {
-                            urlText = it
-                            errorMessage = null
+                            onlineLibraryViewModel?.updateMigrationUrl(it)
                         },
                         placeholder = {
                             Text(
@@ -330,9 +275,7 @@ fun PlaylistMigrateScreen(
                     if (urlText.isNotBlank()) {
                         IconButton(
                             onClick = {
-                                urlText = ""
-                                parsedPlaylist = null
-                                errorMessage = null
+                                onlineLibraryViewModel?.clearMigrationInput()
                             },
                             modifier = Modifier.size(28.dp)
                         ) {
@@ -546,7 +489,10 @@ fun PlaylistMigrateScreen(
                     )
                 }
 
-                itemsIndexed(playlist.tracks) { index, track ->
+                itemsIndexed(
+                    playlist.tracks,
+                    key = { index, track -> "${track.title}_${track.artist}_$index" }
+                ) { index, track ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -623,7 +569,7 @@ fun PlaylistMigrateScreen(
     // Diálogo de éxito
     if (showSuccessDialog) {
         AlertDialog(
-            onDismissRequest = { showSuccessDialog = false },
+            onDismissRequest = { onlineLibraryViewModel?.dismissMigrationSuccess() },
             icon = {
                 Box(
                     modifier = Modifier
@@ -640,7 +586,7 @@ fun PlaylistMigrateScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        showSuccessDialog = false
+                        onlineLibraryViewModel?.dismissMigrationSuccess()
                         onNavigateToPlaylists()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Glassmorphism.emeraldAccent)

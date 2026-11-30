@@ -3,4 +3,7 @@
     <include domain="file" path="."/>
     <include domain="database" path="."/>
     <include domain="sharedpref" path="."/>
+    <exclude domain="sharedpref" path="youtube_login.xml"/>
+    <exclude domain="sharedpref" path="qobuz_config.xml"/>
+    <exclude domain="sharedpref" path="lyrics_prefs.xml"/>
 </full-backup-content>

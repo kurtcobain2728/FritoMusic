@@ -51,7 +51,8 @@ fun RecapScreen(
     val isDark = appColors.isDark
 
     var selectedPeriod by remember { mutableStateOf(RecapPeriod.WEEKLY) }
-    val summary = remember(selectedPeriod) { RecapManager.getSummary(selectedPeriod) }
+    val events by RecapManager.events.collectAsState()
+    val summary = remember(selectedPeriod, events) { RecapManager.getSummary(selectedPeriod) }
 
     Column(
         modifier = Modifier
@@ -350,7 +351,10 @@ fun RecapScreen(
                         )
                     }
                 } else {
-                    itemsIndexed(currentSummary.topSongs) { index, song ->
+                    itemsIndexed(
+                        currentSummary.topSongs,
+                        key = { index, song -> "top_song_${song.title}_${song.artist}_$index" }
+                    ) { index, song ->
                         TopSongRow(rank = index + 1, song = song, appColors = appColors)
                     }
                 }
@@ -376,7 +380,10 @@ fun RecapScreen(
                         )
                     }
                 } else {
-                    itemsIndexed(currentSummary.topArtists) { index, artist ->
+                    itemsIndexed(
+                        currentSummary.topArtists,
+                        key = { index, artist -> "top_artist_${artist.name}_$index" }
+                    ) { index, artist ->
                         TopArtistRow(rank = index + 1, artist = artist, appColors = appColors)
                     }
                 }
@@ -410,7 +417,7 @@ private fun PeriodTabItem(
     ) {
         Text(
             text = title,
-            color = if (selected) Color.White else appColors.textSecondary,
+            color = if (selected) com.frito.music.ui.theme.textColorForBackground(appColors.accent) else appColors.textSecondary,
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
         )

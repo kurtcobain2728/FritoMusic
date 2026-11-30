@@ -13,6 +13,19 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+data class MigrationUiState(
+    val url: String = "",
+    val isAnalyzing: Boolean = false,
+    val isMigrating: Boolean = false,
+    val parsedPlaylist: com.frito.music.service.MigratedPlaylist? = null,
+    val progressCurrent: Int = 0,
+    val progressTotal: Int = 0,
+    val currentSongProgress: String = "",
+    val errorMessage: String? = null,
+    val createdPlaylistId: String? = null,
+    val showSuccessDialog: Boolean = false
+)
+
 class OnlineLibraryViewModel : ViewModel() {
 
     private val _likedSongs = MutableStateFlow<List<SongItem>>(emptyList())
@@ -49,8 +62,10 @@ class OnlineLibraryViewModel : ViewModel() {
         val current = _likedSongIds.value.toMutableSet()
         if (liked) current.add(videoId) else current.remove(videoId)
         _likedSongIds.value = current
-        // Mantener la lista coherente: si se quita el like, eliminar de likedSongs
-        if (!liked) {
+        // Mantener la lista coherente: si se quita el like, recordar para revertir si falla
+        val removedIndex = if (!liked) _likedSongs.value.indexOfFirst { it.id == videoId } else -1
+        val removedSong = if (removedIndex >= 0) _likedSongs.value[removedIndex] else null
+        if (removedSong != null) {
             _likedSongs.value = _likedSongs.value.filterNot { it.id == videoId }
         }
         viewModelScope.launch {
@@ -62,6 +77,11 @@ class OnlineLibraryViewModel : ViewModel() {
                 val rev = _likedSongIds.value.toMutableSet()
                 if (liked) rev.remove(videoId) else rev.add(videoId)
                 _likedSongIds.value = rev
+                if (removedSong != null && _likedSongs.value.none { it.id == videoId }) {
+                    val restored = _likedSongs.value.toMutableList()
+                    restored.add(removedIndex.coerceIn(0, restored.size), removedSong)
+                    _likedSongs.value = restored
+                }
                 _onlineError.value = "No se pudo actualizar en la biblioteca online"
             }
         }
@@ -155,6 +175,7 @@ class OnlineLibraryViewModel : ViewModel() {
     val isLoadingSubscribed: StateFlow<Boolean> = _isLoadingSubscribed.asStateFlow()
 
     fun loadSubscribedArtists(forceRefresh: Boolean = false) {
+        if (!forceRefresh && SubscriptionsManager.subscribedArtists.value.isNotEmpty()) return
         viewModelScope.launch {
             _isLoadingSubscribed.value = true
             SubscriptionsManager.syncWithYouTube()
@@ -175,5 +196,116 @@ class OnlineLibraryViewModel : ViewModel() {
         )
         val newState = SubscriptionsManager.toggleSubscription(dummy)
         onComplete?.invoke(newState)
+    }
+
+    // ── Estado persistente de Migración de Playlists (sobrevive rotación / salir de la pantalla) ──
+    private val _migrationState = MutableStateFlow(MigrationUiState())
+    val migrationState: StateFlow<MigrationUiState> = _migrationState.asStateFlow()
+
+    fun updateMigrationUrl(newUrl: String) {
+        _migrationState.value = _migrationState.value.copy(
+            url = newUrl,
+            errorMessage = null
+        )
+    }
+
+    fun clearMigrationInput() {
+        _migrationState.value = MigrationUiState()
+    }
+
+    fun dismissMigrationSuccess() {
+        _migrationState.value = _migrationState.value.copy(showSuccessDialog = false)
+    }
+
+    fun analyzeMigrationUrl() {
+        val current = _migrationState.value
+        if (current.url.isBlank() || current.isAnalyzing || current.isMigrating) return
+
+        _migrationState.value = current.copy(
+            isAnalyzing = true,
+            errorMessage = null,
+            parsedPlaylist = null,
+            createdPlaylistId = null
+        )
+        viewModelScope.launch {
+            try {
+                val result = com.frito.music.service.PlaylistMigratorService.parsePlaylistUrl(current.url)
+                _migrationState.value = _migrationState.value.copy(
+                    isAnalyzing = false,
+                    parsedPlaylist = result
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _migrationState.value = _migrationState.value.copy(
+                    isAnalyzing = false,
+                    errorMessage = e.message ?: "Error al analizar el enlace de la lista."
+                )
+            }
+        }
+    }
+
+    fun startPlaylistMigration(streamViewModel: StreamViewModel?) {
+        val current = _migrationState.value
+        val playlist = current.parsedPlaylist ?: return
+        if (current.isMigrating) return
+
+        _migrationState.value = current.copy(
+            isMigrating = true,
+            errorMessage = null,
+            progressCurrent = 0,
+            progressTotal = playlist.tracks.size,
+            currentSongProgress = "Buscando canciones en YouTube Music..."
+        )
+        viewModelScope.launch {
+            try {
+                com.frito.music.service.PlaylistMigratorService.resolveTracksWithYouTube(playlist) { cur, tot, song ->
+                    _migrationState.value = _migrationState.value.copy(
+                        progressCurrent = cur,
+                        progressTotal = tot,
+                        currentSongProgress = song
+                    )
+                }
+
+                _migrationState.value = _migrationState.value.copy(
+                    currentSongProgress = "Creando lista en tu cuenta de YouTube Music..."
+                )
+                val createdId = com.frito.music.service.PlaylistMigratorService.syncToYouTubeAccount(playlist)
+
+                val cover = playlist.coverUrl?.takeIf { it.isNotBlank() }
+                    ?: playlist.tracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
+                    ?: "https://i.ytimg.com/vi/${playlist.tracks.firstOrNull { it.resolvedVideoId != null }?.resolvedVideoId}/hqdefault.jpg"
+
+                val newPlaylistItem = com.music.innertube.models.PlaylistItem(
+                    id = createdId,
+                    title = playlist.title,
+                    author = com.music.innertube.models.Artist(name = "Tú", id = null),
+                    songCountText = "${playlist.tracks.count { it.resolvedVideoId != null }} canciones",
+                    thumbnail = cover,
+                    playEndpoint = com.music.innertube.models.WatchEndpoint(playlistId = createdId),
+                    shuffleEndpoint = com.music.innertube.models.WatchEndpoint(playlistId = createdId),
+                    radioEndpoint = null,
+                    isEditable = true
+                )
+                injectCreatedPlaylist(newPlaylistItem)
+                streamViewModel?.injectCreatedPlaylist(newPlaylistItem)
+                loadOnlinePlaylists()
+                loadLikedSongs()
+                streamViewModel?.loadUserPlaylists()
+
+                _migrationState.value = _migrationState.value.copy(
+                    isMigrating = false,
+                    createdPlaylistId = createdId,
+                    showSuccessDialog = true
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _migrationState.value = _migrationState.value.copy(
+                    isMigrating = false,
+                    errorMessage = e.message ?: "Error al migrar la lista de reproducción."
+                )
+            }
+        }
     }
 }

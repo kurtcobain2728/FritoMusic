@@ -1,12 +1,14 @@
 package com.frito.music.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -126,10 +128,23 @@ fun SearchScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
+                            if (query.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { query = "" },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Limpiar búsqueda",
+                                        tint = appColors.textSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    if (query.isEmpty()) {
+                    if (debouncedQuery.isEmpty()) {
                         Text(
                             text = "Sugerencias para ti",
                             color = appColors.textPrimary,
@@ -149,13 +164,14 @@ fun SearchScreen(
                 }
             }
 
-            itemsIndexed(displayList) { index, song ->
+            itemsIndexed(displayList, key = { index, song -> "${song.path}_$index" }) { index, song ->
                 val isFavorite = favorites.contains(song.path)
                 Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                     AudioFileRowUI(
                         song = song,
                         isFavorite = isFavorite,
                         appColors = appColors,
+                        onToggleFavorite = { playerViewModel.toggleFavorite(song.path) },
                         onClick = {
                             playerViewModel.playAudios(displayList, index)
                         }
@@ -163,14 +179,14 @@ fun SearchScreen(
                 }
             }
             
-            if (query.isNotEmpty() && searchResults.isEmpty()) {
+            if (debouncedQuery.isNotEmpty() && searchResults.isEmpty()) {
                 item {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(top = 48.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "No se encontraron resultados para \"$query\"",
+                            text = "No se encontraron resultados para \"$debouncedQuery\"",
                             color = appColors.textSecondary,
                             fontSize = 16.sp
                         )

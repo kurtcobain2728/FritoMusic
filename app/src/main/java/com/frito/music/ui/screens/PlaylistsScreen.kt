@@ -103,7 +103,7 @@ fun PlaylistsScreen(
             selectedTabIndex = pagerState.currentPage,
             containerColor = Color.Transparent,
             contentColor = appColors.textPrimary,
-            divider = { HorizontalDivider(color = Color(0xFF222222)) },
+            divider = { HorizontalDivider(color = appColors.textSecondary.copy(alpha = 0.2f)) },
             indicator = { tabPositions ->
                 TabRowDefaults.SecondaryIndicator(
                     Modifier.tabIndicatorOffset(tabPositions[pagerState.currentPage]),
@@ -366,12 +366,14 @@ private fun PlaylistsOfflineContent(
                             )
                         }
                         Spacer(modifier = Modifier.width(16.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = playlist.name,
                                 color = appColors.textPrimary,
                                 fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
@@ -380,6 +382,7 @@ private fun PlaylistsOfflineContent(
                                 fontSize = 14.sp
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         // X para eliminar la playlist offline
                         Icon(
                             imageVector = Icons.Default.Close,
@@ -407,15 +410,18 @@ private fun PlaylistsOnlineContent(
     val playlists by onlineLibraryViewModel.onlinePlaylists.collectAsState()
     val isLoading by onlineLibraryViewModel.isLoadingPlaylists.collectAsState()
     val error by onlineLibraryViewModel.onlineError.collectAsState()
+    val isLoggedIn by com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.collectAsState()
     var showCreate by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
 
-    LaunchedEffect(Unit) {
-        onlineLibraryViewModel.loadOnlinePlaylists()
+    LaunchedEffect(isLoggedIn) {
+        if (isLoggedIn) {
+            onlineLibraryViewModel.loadOnlinePlaylists()
+        }
     }
 
     when {
-        !com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn() -> {
+        !isLoggedIn -> {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,

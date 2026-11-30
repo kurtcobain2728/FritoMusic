@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -201,17 +202,17 @@ fun StreamHomeScreen(
                                     contentPadding = PaddingValues(horizontal = 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    items(
+                                    itemsIndexed(
                                         displayItems,
-                                        key = { item ->
+                                        key = { index, item ->
                                             when (item) {
-                                                is SongItem -> "${shelf.id}_song_${item.id}"
-                                                is AlbumItem -> "${shelf.id}_album_${item.browseId}"
-                                                is ArtistItem -> "${shelf.id}_artist_${item.id}"
-                                                else -> "${shelf.id}_${item.hashCode()}"
+                                                is SongItem -> "${shelf.id}_song_${item.id}_$index"
+                                                is AlbumItem -> "${shelf.id}_album_${item.browseId}_$index"
+                                                is ArtistItem -> "${shelf.id}_artist_${item.id}_$index"
+                                                else -> "${shelf.id}_${item.hashCode()}_$index"
                                             }
                                         }
-                                    ) { item ->
+                                    ) { _, item ->
                                         when (item) {
                                             is SongItem -> SongCard(
                                                 song = item,
@@ -322,17 +323,17 @@ fun StreamHomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             val sectionSongs = section.items.filterIsInstance<SongItem>().take(10)
-                            items(
+                            itemsIndexed(
                                 section.items.take(10),
-                                key = { item ->
+                                key = { index, item ->
                                     when (item) {
-                                        is SongItem -> "${section.title}_song_${item.id}"
-                                        is AlbumItem -> "${section.title}_album_${item.browseId}"
-                                        is ArtistItem -> "${section.title}_artist_${item.id}"
-                                        else -> "${section.title}_${item.hashCode()}"
+                                        is SongItem -> "${section.title}_song_${item.id}_$index"
+                                        is AlbumItem -> "${section.title}_album_${item.browseId}_$index"
+                                        is ArtistItem -> "${section.title}_artist_${item.id}_$index"
+                                        else -> "${section.title}_${item.hashCode()}_$index"
                                     }
                                 }
-                            ) { item ->
+                            ) { _, item ->
                                 when (item) {
                                     is SongItem -> SongCard(
                                         song = item,
@@ -371,7 +372,10 @@ fun StreamHomeScreen(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                items(page.newReleaseAlbums.take(10), key = { it.browseId }) { album ->
+                                itemsIndexed(
+                                    page.newReleaseAlbums.take(10),
+                                    key = { index, album -> "explore_album_${album.browseId}_$index" }
+                                ) { _, album ->
                                     AlbumCard(
                                         album = album,
                                         onClick = { onAlbumClick(album.browseId) }
@@ -485,17 +489,21 @@ fun ArtistCard(artist: ArtistItem, onClick: () -> Unit) {
 }
 
 @Composable
-fun AlbumCard(album: AlbumItem, onClick: () -> Unit) {
+fun AlbumCard(
+    album: AlbumItem,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier.width(140.dp)
+) {
     val appColors = LocalAppColors.current
 
     Column(
-        modifier = Modifier
-            .width(140.dp)
+        modifier = modifier
             .clickable { onClick() }
     ) {
         Box(
             modifier = Modifier
-                .size(140.dp)
+                .fillMaxWidth()
+                .aspectRatio(1f)
                 .clip(RoundedCornerShape(8.dp))
                 .background(Color.DarkGray)
         ) {
@@ -543,19 +551,19 @@ fun StreamVideoCard(
     title: String,
     subtitle: String,
     imageUrl: String?,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier.width(220.dp)
 ) {
     val appColors = LocalAppColors.current
 
     Column(
-        modifier = Modifier
-            .width(220.dp)
+        modifier = modifier
             .clickable { onClick() }
     ) {
         Box(
             modifier = Modifier
-                .width(220.dp)
-                .height(124.dp)
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color.DarkGray)
         ) {

@@ -365,33 +365,35 @@ private fun FollowedArtistItemCard(
                 }
             )
     ) {
-        // Circular Avatar
-        Box(
-            modifier = Modifier
-                .size(92.dp)
-                .clip(CircleShape)
-                .background(if (appColors.isDark) Color(0xFF1F1F24) else Color(0xFFE5E5EA))
-                .border(
-                    width = 1.5.dp,
-                    color = Glassmorphism.glassBorderColor(appColors.isDark),
-                    shape = CircleShape
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            if (!artist.thumbnail.isNullOrEmpty()) {
-                AsyncImage(
-                    model = artist.thumbnail.resize(width = 184),
-                    contentDescription = artist.title,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Default.Person,
-                    contentDescription = null,
-                    tint = appColors.textSecondary,
-                    modifier = Modifier.size(42.dp)
-                )
+        // Circular Avatar + outer Suscrito badge (outside Clip so badge isn't clipped)
+        Box(modifier = Modifier.size(92.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(if (appColors.isDark) Color(0xFF1F1F24) else Color(0xFFE5E5EA))
+                    .border(
+                        width = 1.5.dp,
+                        color = Glassmorphism.glassBorderColor(appColors.isDark),
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!artist.thumbnail.isNullOrEmpty()) {
+                    AsyncImage(
+                        model = artist.thumbnail.resize(width = 184),
+                        contentDescription = artist.title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Person,
+                        contentDescription = null,
+                        tint = appColors.textSecondary,
+                        modifier = Modifier.size(42.dp)
+                    )
+                }
             }
 
             // Small "Suscrito" check badge at bottom-right
@@ -399,9 +401,9 @@ private fun FollowedArtistItemCard(
                 modifier = Modifier
                     .size(22.dp)
                     .align(Alignment.BottomEnd)
-                .clip(CircleShape)
-                .background(Color(0xFFFF0000))
-                .border(1.5.dp, appColors.background, CircleShape),
+                    .clip(CircleShape)
+                    .background(Color(0xFFFF0000))
+                    .border(1.5.dp, appColors.background, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(

@@ -2,6 +2,7 @@ package com.frito.music.data.repository
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 import com.frito.music.data.models.AudioFile
 import com.frito.music.data.models.FolderNode
@@ -10,6 +11,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 class MediaScanner(private val context: Context) {
+
+    companion object {
+        private val TRACK_PREFIX_REGEX = Regex("""^\d{1,3}\s*[-.]\s*""")
+        private val STORAGE_ROOT_REGEX = Regex("""^/storage/[^/]+$""")
+        private val EMULATED_USER_REGEX = Regex("""^/storage/emulated/\d+""")
+    }
 
     suspend fun scanLocalAudio(): FolderNode = withContext(Dispatchers.IO) {
         val rootNode = FolderNode(name = "Dispositivo", path = "/")
@@ -26,9 +33,12 @@ class MediaScanner(private val context: Context) {
             MediaStore.Audio.Media.ALBUM,
             MediaStore.Audio.Media.DATE_ADDED
         )
-        
-        // Consultar archivos musicales y audios válidos, excluyendo directorios de sistema
-        val selection = "(${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.MIME_TYPE} LIKE 'audio/%' OR ${MediaStore.Audio.Media.DATA} LIKE '%.mp3' OR ${MediaStore.Audio.Media.DATA} LIKE '%.m4a' OR ${MediaStore.Audio.Media.DATA} LIKE '%.flac' OR ${MediaStore.Audio.Media.DATA} LIKE '%.opus' OR ${MediaStore.Audio.Media.DATA} LIKE '%.ogg') AND (${MediaStore.Audio.Media.DATA} NOT LIKE '%/Android/%')"
+
+        // Consultar archivos musicales y audios válidos, excluyendo directorios de sistema y archivos pendientes/vacíos
+        val pendingFilter = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            " AND ${MediaStore.Audio.Media.IS_PENDING} = 0"
+        } else ""
+        val selection = "(${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.MIME_TYPE} LIKE 'audio/%' OR ${MediaStore.Audio.Media.DATA} LIKE '%.mp3' OR ${MediaStore.Audio.Media.DATA} LIKE '%.m4a' OR ${MediaStore.Audio.Media.DATA} LIKE '%.flac' OR ${MediaStore.Audio.Media.DATA} LIKE '%.opus' OR ${MediaStore.Audio.Media.DATA} LIKE '%.ogg') AND (${MediaStore.Audio.Media.DATA} NOT LIKE '%/Android/%') AND ${MediaStore.Audio.Media.DURATION} > 0 AND ${MediaStore.Audio.Media.SIZE} > 0$pendingFilter"
         val folderCoversCache = HashMap<String, String?>()
 
         try {
@@ -74,19 +84,24 @@ class MediaScanner(private val context: Context) {
                             rawArtist.equals("Unknown", ignoreCase = true)
 
                         val grandParent = parentDir?.parentFile
-                        val hasAlbumSubfolder = grandParent != null &&
+                        val grandParentPath = grandParent?.absolutePath.orEmpty()
+                        val hasAlbumSubfolder = parentDir != null &&
+                            !parentDir.name.equals("FritoMusic", ignoreCase = true) &&
+                            grandParent != null &&
                             !grandParent.name.equals("FritoMusic", ignoreCase = true) &&
                             !grandParent.name.equals("Music", ignoreCase = true) &&
+                            !EMULATED_USER_REGEX.matches(grandParentPath) &&
+                            !STORAGE_ROOT_REGEX.matches(grandParentPath) &&
                             grandParent.name.isNotBlank()
 
                         finalArtist = if (!isArtistUnknown && !rawArtist.isNullOrBlank()) {
                             rawArtist
                         } else if (hasAlbumSubfolder) {
-                            grandParent!!.name
+                            grandParent.name
                         } else if (parentDir != null && !parentDir.name.equals("FritoMusic", ignoreCase = true)) {
                             parentDir.name
                         } else if (file.name.contains(" - ")) {
-                            file.nameWithoutExtension.replace("""^\d{1,3}\s*[-.]\s*""".toRegex(), "").substringBefore(" - ").trim()
+                            file.nameWithoutExtension.replace(TRACK_PREFIX_REGEX, "").substringBefore(" - ").trim()
                         } else {
                             "Artista Desconocido"
                         }
@@ -102,7 +117,7 @@ class MediaScanner(private val context: Context) {
                         } else {
                             file.nameWithoutExtension
                         }
-                        finalTitle = titleCandidate.replace("""^\d{1,3}\s*[-.]\s*""".toRegex(), "").trim().ifEmpty { file.nameWithoutExtension }
+                        finalTitle = titleCandidate.replace(TRACK_PREFIX_REGEX, "").trim().ifEmpty { file.nameWithoutExtension }
 
                         val isAlbumUnknown = rawAlbum.isNullOrBlank() ||
                             rawAlbum.equals("<unknown>", ignoreCase = true) ||
@@ -111,7 +126,7 @@ class MediaScanner(private val context: Context) {
                         finalAlbum = if (!isAlbumUnknown && !rawAlbum.isNullOrBlank()) {
                             rawAlbum
                         } else if (hasAlbumSubfolder) {
-                            parentDir!!.name
+                            parentDir.name
                         } else {
                             "Álbum Desconocido"
                         }
@@ -171,15 +186,17 @@ class MediaScanner(private val context: Context) {
 
     private fun insertIntoTree(root: FolderNode, dir: File, audioFile: AudioFile) {
         var relativePath = dir.absolutePath
-        
-        // Simplificar ruta de almacenamiento interno
-        if (relativePath.startsWith("/storage/emulated/0")) {
-            relativePath = relativePath.removePrefix("/storage/emulated/0")
+        var sdRootDir: File? = null
+
+        // Simplificar ruta de almacenamiento interno (soporta multiusuario /storage/emulated/<id>)
+        if (relativePath.startsWith("/storage/emulated/")) {
+            relativePath = relativePath.replaceFirst(EMULATED_USER_REGEX, "")
         } else if (relativePath.startsWith("/storage/")) {
             // Simplificar ruta de tarjeta SD
-            val parts = relativePath.split("/")
-            if (parts.size >= 3) {
-                val sdCardId = parts[2]
+            val pathParts = relativePath.split("/")
+            if (pathParts.size >= 3) {
+                val sdCardId = pathParts[2]
+                sdRootDir = File("/storage/$sdCardId")
                 relativePath = relativePath.replaceFirst("/storage/$sdCardId", "/Tarjeta SD")
             }
         }
@@ -189,11 +206,15 @@ class MediaScanner(private val context: Context) {
         var temp: File? = dir
         while (temp != null && temp.parentFile != null &&
             temp.absolutePath != "/" &&
-            temp.absolutePath != "/storage/emulated/0" &&
-            !temp.absolutePath.matches(Regex("""^/storage/[^/]+$"""))
+            !EMULATED_USER_REGEX.matches(temp.absolutePath) &&
+            !STORAGE_ROOT_REGEX.matches(temp.absolutePath)
         ) {
             ancestors.add(0, temp)
             temp = temp.parentFile
+        }
+        // Alinear índice 0 ("Tarjeta SD") con /storage/<sdCardId> para evitar desfase off-by-one
+        if (sdRootDir != null) {
+            ancestors.add(0, sdRootDir)
         }
 
         var currentNode = root

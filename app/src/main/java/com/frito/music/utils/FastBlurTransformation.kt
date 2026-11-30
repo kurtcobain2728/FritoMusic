@@ -21,12 +21,30 @@ class FastBlurTransformation(
     override suspend fun transform(input: Bitmap, size: Size): Bitmap {
         if (radius <= 0) return input
 
-        val targetW = max((input.width / sampling).toInt(), 16)
-        val targetH = max((input.height / sampling).toInt(), 16)
+        val safeSampling = if (sampling <= 0f) 1f else sampling
+        val targetW = max((input.width / safeSampling).toInt(), 16)
+        val targetH = max((input.height / safeSampling).toInt(), 16)
 
         val smallBitmap = Bitmap.createScaledBitmap(input, targetW, targetH, true)
-        val blurredSmall = applyBoxBlur(smallBitmap, radius.coerceIn(1, 25))
-        return blurredSmall
+        return try {
+            applyBoxBlur(smallBitmap, radius.coerceIn(1, 25))
+        } finally {
+            if (smallBitmap !== input && !smallBitmap.isRecycled) {
+                smallBitmap.recycle()
+            }
+        }
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FastBlurTransformation) return false
+        return radius == other.radius && sampling == other.sampling
+    }
+
+    override fun hashCode(): Int {
+        var result = radius
+        result = 31 * result + sampling.hashCode()
+        return result
     }
 
     private fun applyBoxBlur(src: Bitmap, r: Int): Bitmap {

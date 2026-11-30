@@ -8,8 +8,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import com.frito.music.ui.theme.LocalAppColors
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -19,16 +20,21 @@ fun FritoPullRefresh(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
+    val appColors = LocalAppColors.current
     val pullRefreshState = rememberPullToRefreshState()
 
-    if (pullRefreshState.isRefreshing) {
-        LaunchedEffect(true) {
+    LaunchedEffect(pullRefreshState.isRefreshing) {
+        if (pullRefreshState.isRefreshing) {
             onRefresh()
+            delay(150L)
+            if (!isRefreshing) {
+                pullRefreshState.endRefresh()
+            }
         }
     }
 
     LaunchedEffect(isRefreshing) {
-        if (!isRefreshing) {
+        if (!isRefreshing && pullRefreshState.isRefreshing) {
             pullRefreshState.endRefresh()
         }
     }
@@ -42,8 +48,8 @@ fun FritoPullRefresh(
             PullToRefreshContainer(
                 state = pullRefreshState,
                 modifier = Modifier.align(Alignment.TopCenter),
-                containerColor = Color(0xFF282828),
-                contentColor = Color(0xFF1DB954)
+                containerColor = appColors.surface,
+                contentColor = appColors.accent
             )
         }
     }

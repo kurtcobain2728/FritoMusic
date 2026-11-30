@@ -21,3 +21,6 @@ node_modules
 .kotlin/
 .superpowers/
 docs/
+signing.properties
+*.jks
+*.keystore

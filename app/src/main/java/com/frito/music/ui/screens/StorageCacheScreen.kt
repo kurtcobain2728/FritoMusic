@@ -160,7 +160,10 @@ fun StorageCacheScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            ) {
                                 Box(
                                     modifier = Modifier
                                         .size(40.dp)
@@ -212,9 +215,10 @@ fun StorageCacheScreen(
                             value = currentLimitIndex.toFloat(),
                             onValueChange = { newVal ->
                                 val idx = newVal.roundToInt().coerceIn(0, limitOptions.size - 1)
-                                val selectedBytes = limitOptions[idx].first
-                                musicLimitBytes = selectedBytes
-                                StorageCacheManager.setMusicCacheLimitBytes(context, selectedBytes)
+                                musicLimitBytes = limitOptions[idx].first
+                            },
+                            onValueChangeFinished = {
+                                StorageCacheManager.setMusicCacheLimitBytes(context, musicLimitBytes)
                             },
                             valueRange = 0f..(limitOptions.size - 1).toFloat(),
                             steps = limitOptions.size - 2,
@@ -268,7 +272,10 @@ fun StorageCacheScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.MusicNote,
                                     contentDescription = null,
@@ -362,7 +369,10 @@ fun StorageCacheScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.Image,
                                     contentDescription = null,

@@ -39,6 +39,7 @@ object StorageCacheManager {
         maxOf(activeSpace, dirSize)
     }
 
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
     suspend fun getImageCacheSizeBytes(context: Context): Long = withContext(Dispatchers.IO) {
         val coil = Coil.imageLoader(context)
         val coilDiskSize = runCatching { coil.diskCache?.size ?: 0L }.getOrDefault(0L)
@@ -49,15 +50,23 @@ object StorageCacheManager {
     }
 
     suspend fun clearMusicCache(context: Context): Unit = withContext(Dispatchers.IO) {
-        try {
-            PlayerCacheHolder.clearEntireCache()
-        } catch (e: Exception) {
-            android.util.Log.w("StorageCacheManager", "Error en PlayerCacheHolder.clear: ${e.message}")
+        val hasOpenCache = PlayerCacheHolder.cache != null
+        if (hasOpenCache) {
+            try {
+                PlayerCacheHolder.clearEntireCache()
+            } catch (e: Exception) {
+                android.util.Log.w("StorageCacheManager", "Error en PlayerCacheHolder.clear: ${e.message}")
+            }
+        } else {
+            val streamDir = File(context.cacheDir, "stream-cache")
+            deleteDirectoryContents(streamDir)
         }
-        val streamDir = File(context.cacheDir, "stream-cache")
-        deleteDirectoryContents(streamDir)
+        // Limpiar temporales huérfanos de descargas
+        val tempDownloadDir = File(context.cacheDir, "online_downloads")
+        deleteDirectoryContents(tempDownloadDir)
     }
 
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
     suspend fun clearImageCache(context: Context): Unit = withContext(Dispatchers.IO) {
         try {
             val coil = Coil.imageLoader(context)
@@ -66,10 +75,9 @@ object StorageCacheManager {
         } catch (e: Exception) {
             android.util.Log.w("StorageCacheManager", "Error en Coil.clear: ${e.message}")
         }
-        val coilDir = File(context.cacheDir, "image_cache")
-        val altCoilDir = File(context.cacheDir, "coil")
-        deleteDirectoryContents(coilDir)
-        deleteDirectoryContents(altCoilDir)
+        // Solo borrar directorio heredado en desuso; NO borrar cacheDir/coil bajo DiskCache abierto
+        val legacyCoilDir = File(context.cacheDir, "image_cache")
+        deleteDirectoryContents(legacyCoilDir)
     }
 
     private fun calculateDirectorySize(dir: File?): Long {

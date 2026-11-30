@@ -5,6 +5,10 @@ import android.content.SharedPreferences
 import com.music.innertube.models.Artist
 import com.music.innertube.models.PlaylistItem
 import com.music.innertube.models.WatchEndpoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -17,15 +21,22 @@ import org.json.JSONObject
 object MigratedPlaylistsManager {
     private const val PREFS_NAME = "frito_migrated_playlists_prefs"
     private const val KEY_PLAYLISTS = "saved_migrated_playlists"
-    private var prefs: SharedPreferences? = null
 
+    @Volatile
+    private var prefs: SharedPreferences? = null
+    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val lock = Any()
+    @Volatile
+    private var cachedPlaylists: List<PlaylistItem>? = null
+
+    @Synchronized
     fun init(context: Context) {
-        if (prefs == null) {
-            prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        }
+        if (prefs != null) return
+        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        cachedPlaylists = loadFromPrefs()
     }
 
-    fun getAll(): List<PlaylistItem> {
+    private fun loadFromPrefs(): List<PlaylistItem> {
         val sp = prefs ?: return emptyList()
         val jsonStr = sp.getString(KEY_PLAYLISTS, "[]") ?: "[]"
         val list = mutableListOf<PlaylistItem>()
@@ -58,31 +69,15 @@ object MigratedPlaylistsManager {
         return list
     }
 
-    fun save(item: PlaylistItem) {
-        val sp = prefs ?: return
-        val current = getAll().toMutableList()
-        current.removeAll { it.id == item.id }
-        current.add(0, item) // Más reciente al inicio
-
-        val arr = JSONArray()
-        for (pl in current) {
-            val obj = JSONObject()
-            obj.put("id", pl.id)
-            obj.put("title", pl.title)
-            obj.put("songCount", pl.songCountText ?: "")
-            obj.put("thumbnail", pl.thumbnail ?: "")
-            obj.put("author", pl.author?.name ?: "Tú")
-            arr.put(obj)
-        }
-        sp.edit().putString(KEY_PLAYLISTS, arr.toString()).apply()
+    fun getAll(): List<PlaylistItem> = synchronized(lock) {
+        cachedPlaylists ?: loadFromPrefs().also { cachedPlaylists = it }
     }
 
-    fun delete(playlistId: String) {
+    private fun persistSnapshot(snapshot: List<PlaylistItem>) {
         val sp = prefs ?: return
-        val current = getAll().toMutableList()
-        if (current.removeAll { it.id == playlistId }) {
+        saveScope.launch {
             val arr = JSONArray()
-            for (pl in current) {
+            for (pl in snapshot) {
                 val obj = JSONObject()
                 obj.put("id", pl.id)
                 obj.put("title", pl.title)
@@ -92,6 +87,34 @@ object MigratedPlaylistsManager {
                 arr.put(obj)
             }
             sp.edit().putString(KEY_PLAYLISTS, arr.toString()).apply()
+        }
+    }
+
+    fun save(item: PlaylistItem) {
+        val cleanTarget = item.id.removePrefix("VL")
+        val snapshot = synchronized(lock) {
+            val current = getAll().toMutableList()
+            current.removeAll { it.id.removePrefix("VL") == cleanTarget }
+            current.add(0, item) // Más reciente al inicio
+            val next = current.toList()
+            cachedPlaylists = next
+            next
+        }
+        persistSnapshot(snapshot)
+    }
+
+    fun delete(playlistId: String) {
+        val cleanTarget = playlistId.removePrefix("VL")
+        val snapshot = synchronized(lock) {
+            val current = getAll().toMutableList()
+            if (current.removeAll { it.id == playlistId || it.id.removePrefix("VL") == cleanTarget }) {
+                val next = current.toList()
+                cachedPlaylists = next
+                next
+            } else null
+        }
+        if (snapshot != null) {
+            persistSnapshot(snapshot)
         }
     }
 }

@@ -3,10 +3,12 @@ package com.frito.music.ui.theme
 import android.graphics.BlurMaskFilter
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Shape
@@ -53,31 +55,40 @@ fun Modifier.glowShadow(
     offsetY: Dp = 0.dp,
     offsetX: Dp = 0.dp,
     shape: Shape = RoundedCornerShape(24.dp)
-): Modifier = this.drawBehind {
+): Modifier = this.drawWithCache {
     val blurRadiusPx = blurRadius.toPx()
-    if (blurRadiusPx <= 0f) return@drawBehind
+    if (blurRadiusPx <= 0f) {
+        return@drawWithCache onDrawBehind {}
+    }
 
     val spreadPx = spreadRadius.toPx()
     val offsetXPx = offsetX.toPx()
     val offsetYPx = offsetY.toPx()
+    val frameworkPaint = Paint().asFrameworkPaint().apply {
+        this.color = color.copy(alpha = alpha).toArgb()
+        this.isAntiAlias = true
+        this.maskFilter = BlurMaskFilter(blurRadiusPx, BlurMaskFilter.Blur.NORMAL)
+    }
 
-    drawIntoCanvas { canvas ->
-        val paint = Paint().asFrameworkPaint().apply {
-            this.color = color.copy(alpha = alpha).toArgb()
-            this.isAntiAlias = true
-            this.maskFilter = BlurMaskFilter(blurRadiusPx, BlurMaskFilter.Blur.NORMAL)
+    val left = offsetXPx - spreadPx
+    val top = offsetYPx - spreadPx
+    val right = size.width + offsetXPx + spreadPx
+    val bottom = size.height + offsetYPx + spreadPx
+    val isCircle = shape == CircleShape
+    val cornerRadius = (shape as? CornerBasedShape)?.topStart?.toPx(size, this) ?: (blurRadiusPx / 2f)
+
+    onDrawBehind {
+        drawIntoCanvas { canvas ->
+            if (isCircle) {
+                canvas.nativeCanvas.drawOval(left, top, right, bottom, frameworkPaint)
+            } else {
+                canvas.nativeCanvas.drawRoundRect(
+                    left, top, right, bottom,
+                    cornerRadius, cornerRadius,
+                    frameworkPaint
+                )
+            }
         }
-
-        val left = offsetXPx - spreadPx
-        val top = offsetYPx - spreadPx
-        val right = size.width + offsetXPx + spreadPx
-        val bottom = size.height + offsetYPx + spreadPx
-
-        canvas.nativeCanvas.drawRoundRect(
-            left, top, right, bottom,
-            blurRadiusPx / 2f, blurRadiusPx / 2f,
-            paint
-        )
     }
 }
 

@@ -38,8 +38,8 @@ import androidx.work.workDataOf
 import com.frito.music.downloader.OnlineMusicDownloadWorker
 import com.frito.music.downloader.OnlineQuality
 import com.frito.music.ui.theme.LocalAppColors
+import com.frito.music.ui.theme.textColorForBackground
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadQualityBottomSheet(
     videoId: String,
@@ -50,20 +50,6 @@ fun DownloadQualityBottomSheet(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val appColors = LocalAppColors.current
-    var showPermissionDialog by remember { mutableStateOf(false) }
-    var selectedQualityForDownload by remember { mutableStateOf<OnlineQuality?>(null) }
-
-    fun hasStoragePermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-    }
 
     fun startDownload(quality: OnlineQuality) {
         val downloadRequest = OneTimeWorkRequestBuilder<OnlineMusicDownloadWorker>()
@@ -102,10 +88,51 @@ fun DownloadQualityBottomSheet(
         onDismiss()
     }
 
+    DownloadQualitySheetContent(
+        headerIcon = Icons.Rounded.Download,
+        headerEyebrow = "DESCARGAR CANCIÓN",
+        headerTitle = title,
+        headerSubtitle = artist,
+        destinationText = "Se guardará en: Almacenamiento Principal / FritoMusic / $artist /",
+        permissionMessage = "Para guardar y organizar tu música directamente en la carpeta FritoMusic de tu almacenamiento principal, se requiere conceder acceso al almacenamiento.",
+        onDismiss = onDismiss,
+        onStartDownload = ::startDownload
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun DownloadQualitySheetContent(
+    headerIcon: ImageVector,
+    headerEyebrow: String,
+    headerTitle: String,
+    headerSubtitle: String,
+    destinationText: String,
+    extraFooterNote: String? = null,
+    permissionMessage: String,
+    onDismiss: () -> Unit,
+    onStartDownload: (OnlineQuality) -> Unit
+) {
+    val context = LocalContext.current
+    val appColors = LocalAppColors.current
+    var showPermissionDialog by remember { mutableStateOf(false) }
+    var selectedQualityForDownload by remember { mutableStateOf<OnlineQuality?>(null) }
+
+    fun hasStoragePermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
         onResult = { _ ->
-            selectedQualityForDownload?.let { startDownload(it) }
+            selectedQualityForDownload?.let(onStartDownload)
         }
     )
 
@@ -121,7 +148,7 @@ fun DownloadQualityBottomSheet(
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             return
         }
-        startDownload(quality)
+        onStartDownload(quality)
     }
 
     val legacyPermissionLauncher = rememberLauncherForActivityResult(
@@ -149,7 +176,6 @@ fun DownloadQualityBottomSheet(
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 36.dp)
         ) {
-            // Header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -162,7 +188,7 @@ fun DownloadQualityBottomSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Download,
+                        imageVector = headerIcon,
                         contentDescription = null,
                         tint = appColors.accent,
                         modifier = Modifier.size(24.dp)
@@ -171,14 +197,14 @@ fun DownloadQualityBottomSheet(
                 Spacer(modifier = Modifier.width(16.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "DESCARGAR CANCIÓN",
+                        text = headerEyebrow,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = appColors.accent,
                         letterSpacing = 1.sp
                     )
                     Text(
-                        text = title,
+                        text = headerTitle,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
                         color = appColors.textPrimary,
@@ -186,7 +212,7 @@ fun DownloadQualityBottomSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = artist,
+                        text = headerSubtitle,
                         fontSize = 13.sp,
                         color = appColors.textSecondary,
                         maxLines = 1,
@@ -196,7 +222,7 @@ fun DownloadQualityBottomSheet(
             }
 
             Spacer(modifier = Modifier.height(20.dp))
-            Divider(color = appColors.textSecondary.copy(alpha = 0.15f))
+            HorizontalDivider(color = appColors.textSecondary.copy(alpha = 0.15f))
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
@@ -208,35 +234,28 @@ fun DownloadQualityBottomSheet(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Opción 1: Normal (160 kbps)
             QualityOptionCard(
                 icon = Icons.Rounded.MusicNote,
                 title = "Normal (YouTube Music)",
                 subtitle = "Opus ~160 kbps • Rápida y garantizada",
                 badge = "160 kbps",
                 badgeColor = Color(0xFF4CAF50),
-                onClick = {
-                    onQualityOptionClicked(OnlineQuality.NORMAL)
-                }
+                onClick = { onQualityOptionClicked(OnlineQuality.NORMAL) }
             )
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Opción 2: Media (320 kbps)
             QualityOptionCard(
                 icon = Icons.Rounded.HighQuality,
                 title = "Media (Alta Fidelidad)",
                 subtitle = "AAC / MP3 320 kbps • Excelente balance",
                 badge = "320 kbps",
                 badgeColor = Color(0xFF2196F3),
-                onClick = {
-                    onQualityOptionClicked(OnlineQuality.MEDIUM)
-                }
+                onClick = { onQualityOptionClicked(OnlineQuality.MEDIUM) }
             )
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Opción 3: Alta (FLAC) - Próximamente (no seleccionable)
             QualityOptionCard(
                 icon = Icons.Rounded.GraphicEq,
                 title = "Alta (Lossless)",
@@ -249,10 +268,18 @@ fun DownloadQualityBottomSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
             Text(
-                text = "Se guardará en: Almacenamiento Principal / FritoMusic / $artist /",
+                text = destinationText,
                 fontSize = 11.sp,
                 color = appColors.textSecondary.copy(alpha = 0.7f)
             )
+            if (extraFooterNote != null) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = extraFooterNote,
+                    fontSize = 11.sp,
+                    color = appColors.textSecondary.copy(alpha = 0.6f)
+                )
+            }
         }
     }
 
@@ -279,7 +306,7 @@ fun DownloadQualityBottomSheet(
             },
             text = {
                 Text(
-                    text = "Para guardar y organizar tu música directamente en la carpeta FritoMusic de tu almacenamiento principal, se requiere conceder acceso al almacenamiento.",
+                    text = permissionMessage,
                     fontSize = 14.sp,
                     color = appColors.textSecondary
                 )
@@ -305,7 +332,11 @@ fun DownloadQualityBottomSheet(
                     colors = ButtonDefaults.buttonColors(containerColor = appColors.accent),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text("Conceder Permiso", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Conceder Permiso",
+                        color = textColorForBackground(appColors.accent),
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             dismissButton = {

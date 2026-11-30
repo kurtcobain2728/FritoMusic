@@ -17,7 +17,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -55,6 +55,7 @@ fun StreamAllVideosScreen(
     val appColors = LocalAppColors.current
     val videos by streamViewModel.paginatedVideos.collectAsState()
     val isLoadingMore by streamViewModel.isLoadingMoreVideos.collectAsState()
+    val isLoadingHome by streamViewModel.isLoadingHome.collectAsState()
 
     val gridState = rememberSaveable(key = "stream_all_videos_grid", saver = LazyGridState.Saver) {
         LazyGridState()
@@ -112,7 +113,7 @@ fun StreamAllVideosScreen(
         }
 
         FritoPullRefresh(
-            isRefreshing = false,
+            isRefreshing = isLoadingHome,
             onRefresh = { streamViewModel.loadHomeContent(forceRefresh = true) },
             modifier = Modifier.fillMaxSize()
         ) {
@@ -139,11 +140,12 @@ fun StreamAllVideosScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(videos, key = { it.id }) { videoSong ->
+                    itemsIndexed(videos, key = { index, videoSong -> "${videoSong.id}_$index" }) { _, videoSong ->
                         StreamVideoCard(
                             title = videoSong.title,
                             subtitle = videoSong.artists.joinToString(", ") { it.name },
                             imageUrl = videoSong.thumbnail,
+                            modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 streamViewModel.playArtistSong(
                                     song = videoSong,

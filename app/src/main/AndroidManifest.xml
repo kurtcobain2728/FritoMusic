@@ -68,7 +68,6 @@
                 <action android:name="com.frito.music.ACTION_PLAY_PAUSE" />
                 <action android:name="com.frito.music.ACTION_NEXT" />
                 <action android:name="com.frito.music.ACTION_PREV" />
-                <action android:name="com.frito.music.ACTION_UPDATE_WIDGET" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

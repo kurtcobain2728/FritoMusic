@@ -40,6 +40,7 @@ import com.frito.music.ui.theme.glowShadow
 import com.frito.music.ui.theme.rememberAppHaptics
 import com.frito.music.ui.viewmodels.PlayerViewModel
 import com.frito.music.utils.resize
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * MiniPlayer flotante con estética Glassmorphism, resplandor esmeralda dinámico
@@ -54,7 +55,6 @@ fun MiniPlayer(
 ) {
     val currentAudio by viewModel.currentAudio.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
-    val progress by viewModel.progress.collectAsState()
     val appColors = LocalAppColors.current
     val haptics = rememberAppHaptics()
     val context = LocalContext.current
@@ -160,11 +160,14 @@ fun MiniPlayer(
                     )
 
                     if (audio.albumUri != null) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
+                        val imageRequest = remember(audio.albumUri, context) {
+                            ImageRequest.Builder(context)
                                 .data(audio.albumUri.resize(width = 96))
                                 .crossfade(250)
-                                .build(),
+                                .build()
+                        }
+                        AsyncImage(
+                            model = imageRequest,
                             contentDescription = "Carátula",
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Crop
@@ -267,21 +270,33 @@ fun MiniPlayer(
                 }
             }
 
-            // Barra de progreso inferior de alta precisión (2.5dp)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .background(appColors.accent.copy(alpha = 0.18f))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(progress.coerceIn(0f, 1f))
-                        .background(appColors.accent)
-                )
-            }
+            // Barra de progreso inferior aislada para evitar recomponer MiniPlayer en cada tick
+            MiniPlayerProgressBar(
+                progressFlow = viewModel.progress,
+                accentColor = appColors.accent
+            )
         }
+    }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    progressFlow: StateFlow<Float>,
+    accentColor: Color
+) {
+    val progress by progressFlow.collectAsState()
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .background(accentColor.copy(alpha = 0.18f))
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .fillMaxWidth(progress.coerceIn(0f, 1f))
+                .background(accentColor)
+        )
     }
 }
 

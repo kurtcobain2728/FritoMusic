@@ -1,21 +1,25 @@
 package com.frito.music.data.network.yt
 
-import android.net.Uri
+import androidx.media3.datasource.DataSpec
 import com.music.innertube.models.YouTubeClient
+import java.net.URI
 import java.util.Locale
 
 /**
  * Portado de FridaMusic (StreamClientUtils): mantiene las peticiones de stream
  * (pruebas de reproducibilidad y reproducción en Media3) en el MISMO perfil de
  * cliente que emitió la URL.
- *
- * Por qué es necesario: las URLs de googlevideo vienen "atadas" al cliente que
- * las pidió. Los parámetros `c=` (cliente) y `cver=` (versión) identifican ese
- * cliente, y el CDN espera su User-Agent exacto (más Origin/Referer en clientes
- * TV/Web). Enviar otro perfil produce HTTP 403 (bot-detection) — la causa raíz
- * de que "resuelva bien pero falle al reproducir".
  */
 object StreamClientUtils {
+
+    private val CVER_REGEX = Regex("cver=[^&]+")
+    private val YOUTUBE_MEDIA_DOMAINS = setOf(
+        "googlevideo.com",
+        "googleusercontent.com",
+        "youtube.com",
+        "youtube-nocookie.com",
+        "ytimg.com"
+    )
 
     data class StreamRequestProfile(
         val requestedClientName: String,
@@ -39,18 +43,50 @@ object StreamClientUtils {
             }
     }
 
-    fun isYouTubeMediaHost(host: String): Boolean =
-        host.endsWith("googlevideo.com") ||
-            host.endsWith("googleusercontent.com") ||
-            host.endsWith("youtube.com") ||
-            host.endsWith("youtube-nocookie.com") ||
-            host.endsWith("ytimg.com")
+    fun isYouTubeMediaHost(host: String): Boolean {
+        val clean = host.trim().lowercase(Locale.US)
+        if (clean.isEmpty()) return false
+        return YOUTUBE_MEDIA_DOMAINS.any { domain ->
+            clean == domain || clean.endsWith(".$domain")
+        }
+    }
+
+    /**
+     * Ajusta el DataSpec de los streams de YouTube antes de llegar a la red:
+     * limita la longitud al `clen` restante para enviar cabecera `Range` acotada.
+     */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun boundRemoteStreamLength(dataSpec: DataSpec): DataSpec {
+        if (dataSpec.length >= 0) return dataSpec
+        val host = dataSpec.uri.host ?: return dataSpec
+        if (!isYouTubeMediaHost(host)) return dataSpec
+        val totalLength = dataSpec.uri.getQueryParameter("clen")?.toLongOrNull()?.takeIf { it > 0 }
+            ?: return dataSpec
+        val remaining = totalLength - dataSpec.position
+        if (remaining <= 0) return dataSpec
+        return dataSpec.buildUpon().setLength(remaining).build()
+    }
+
+    private fun parseQueryParams(url: String): Map<String, String> {
+        val rawQuery = runCatching { URI(url).rawQuery }.getOrNull() ?: return emptyMap()
+        if (rawQuery.isBlank()) return emptyMap()
+        val result = HashMap<String, String>()
+        rawQuery.split('&').forEach { pair ->
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                val key = pair.substring(0, idx)
+                val value = pair.substring(idx + 1)
+                result[key] = value
+            }
+        }
+        return result
+    }
 
     fun resolveRequestProfile(url: String): StreamRequestProfile {
-        val uri = runCatching { Uri.parse(url) }.getOrNull()
+        val params = parseQueryParams(url)
         return resolveRequestProfile(
-            clientName = uri?.getQueryParameter("c"),
-            clientVersion = uri?.getQueryParameter("cver"),
+            clientName = params["c"],
+            clientVersion = params["cver"],
         )
     }
 
@@ -62,7 +98,8 @@ object StreamClientUtils {
         val requestedVersion = clientVersion?.trim().orEmpty()
         val client = resolveClient(requestedName, requestedVersion)
         val isTv = isTvClient(client)
-        val isWeb = isWebMusicClient(client)
+        val isWebMusic = client.clientName.equals("WEB_REMIX", ignoreCase = true)
+        val isStandardWeb = isStandardWebClient(client)
 
         return StreamRequestProfile(
             requestedClientName = requestedName.ifEmpty { client.clientName },
@@ -72,15 +109,17 @@ object StreamClientUtils {
             userAgent = client.userAgent,
             origin = when {
                 isTv -> YouTubeClient.ORIGIN_YOUTUBE
-                isWeb -> YouTubeClient.ORIGIN_YOUTUBE_MUSIC
+                isWebMusic -> YouTubeClient.ORIGIN_YOUTUBE_MUSIC
+                isStandardWeb -> YouTubeClient.ORIGIN_YOUTUBE
                 else -> null
             },
             referer = when {
                 isTv -> YouTubeClient.REFERER_YOUTUBE_TV
-                isWeb -> YouTubeClient.REFERER_YOUTUBE_MUSIC
+                isWebMusic -> YouTubeClient.REFERER_YOUTUBE_MUSIC
+                isStandardWeb -> "${YouTubeClient.ORIGIN_YOUTUBE}/"
                 else -> null
             },
-            requiresPlaybackProbeRanges = isTv || isWeb,
+            requiresPlaybackProbeRanges = isTv || isWebMusic || isStandardWeb,
         )
     }
 
@@ -116,13 +155,13 @@ object StreamClientUtils {
         client.clientName.uppercase(Locale.US) in
             setOf("TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "TVHTML5_SIMPLY")
 
-    private fun isWebMusicClient(client: YouTubeClient): Boolean =
+    private fun isStandardWebClient(client: YouTubeClient): Boolean =
         client.clientName.uppercase(Locale.US) in
-            setOf("WEB", "WEB_REMIX", "WEB_CREATOR", "MWEB", "WEB_EMBEDDED_PLAYER")
+            setOf("WEB", "WEB_CREATOR", "MWEB", "WEB_EMBEDDED_PLAYER")
 
     fun patchClientVersion(url: String, clientVersion: String): String {
         if (!url.contains("cver=")) return url
-        return url.replace(Regex("cver=[^&]+"), "cver=$clientVersion")
+        return url.replace(CVER_REGEX, "cver=$clientVersion")
     }
 
     fun appendPoToken(url: String, poToken: String): String {

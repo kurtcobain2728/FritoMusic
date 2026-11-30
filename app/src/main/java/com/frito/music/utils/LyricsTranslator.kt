@@ -1,40 +1,46 @@
 package com.frito.music.utils
 
+import android.util.LruCache
+import com.frito.music.data.network.yt.PlaybackHttpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.Request
 import org.json.JSONArray
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 
 object LyricsTranslator {
 
-    private val cache = mutableMapOf<String, List<String>>()
+    private val HTML_COMMENT_REGEX = Regex("<!--[\\s\\S]*?-->")
+    private val HTML_TAG_REGEX = Regex("<[^>]*>")
+    private val cache = object : LruCache<String, List<String>>(50) {}
 
     /**
      * Traduce una lista de líneas de letra al idioma objetivo (por defecto español 'es').
-     * Utiliza la API JSON directa de Google Translate GTX vía POST con parsing de JSONArray,
-     * garantizando texto puro y libre de basura HTML, scripts, estilos o etiquetas.
+     * Usa caché LRU acotada y verifica la alineación exacta de líneas antes de cachear.
      */
     suspend fun translate(lines: List<String>, targetLang: String = "es"): List<String> = withContext(Dispatchers.IO) {
         if (lines.isEmpty()) return@withContext emptyList()
 
-        val cacheKey = "$targetLang:${lines.joinToString("\n")}"
-        cache[cacheKey]?.let { return@withContext it }
+        val cacheKey = "$targetLang:${lines.joinToString("\n").hashCode()}:${lines.size}"
+        synchronized(cache) { cache.get(cacheKey) }?.let { return@withContext it }
 
-        // Método 1: Traducción directa por lotes usando el endpoint JSON oficial de GTX
-        val directResult = runCatching { translateViaGtx(lines, targetLang) }.getOrNull()
+        val directResult = runCatching { translateViaGtx(lines, targetLang) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
         if (!directResult.isNullOrEmpty() && directResult.size == lines.size) {
             val cleaned = directResult.map { cleanLine(it) }
-            cache[cacheKey] = cleaned
+            synchronized(cache) { cache.put(cacheKey, cleaned) }
             return@withContext cleaned
         }
 
-        // Método 2: Chunking por bloques pequeños de 20 líneas en caso de canciones muy largas
-        val chunkedResult = runCatching { translateViaGtxChunked(lines, targetLang) }.getOrNull()
+        val chunkedResult = runCatching { translateViaGtxChunked(lines, targetLang) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
         if (!chunkedResult.isNullOrEmpty() && chunkedResult.size == lines.size) {
             val cleaned = chunkedResult.map { cleanLine(it) }
-            cache[cacheKey] = cleaned
+            synchronized(cache) { cache.put(cacheKey, cleaned) }
             return@withContext cleaned
         }
 
@@ -43,45 +49,41 @@ object LyricsTranslator {
 
     private fun translateViaGtx(lines: List<String>, targetLang: String): List<String>? {
         val textToTranslate = lines.joinToString("\n")
-        val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$targetLang&dt=t")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 5000
-            readTimeout = 5000
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            setRequestProperty(
+        val encodedLang = URLEncoder.encode(targetLang, "UTF-8")
+        val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$encodedLang&dt=t"
+        val body = FormBody.Builder()
+            .add("q", textToTranslate)
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .post(body)
+            .header(
                 "User-Agent",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             )
-        }
+            .build()
 
-        val postData = "q=" + URLEncoder.encode(textToTranslate, "UTF-8")
-        conn.outputStream.use { it.write(postData.toByteArray(Charsets.UTF_8)) }
-
-        if (conn.responseCode == 200) {
-            val response = conn.inputStream.bufferedReader().use { it.readText() }
-            val jsonArray = JSONArray(response)
+        PlaybackHttpClient.client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val responseText = response.body.string()
+            val jsonArray = JSONArray(responseText)
             val sentencesArray = jsonArray.optJSONArray(0) ?: return null
 
             val translatedBuilder = StringBuilder()
             for (i in 0 until sentencesArray.length()) {
                 val sentence = sentencesArray.optJSONArray(i) ?: continue
-                val part = sentence.optString(0, "")
-                translatedBuilder.append(part)
+                translatedBuilder.append(sentence.optString(0, ""))
             }
 
-            val fullText = translatedBuilder.toString()
-            val splitLines = fullText.split("\n")
-            return lines.indices.map { i ->
-                cleanLine(splitLines.getOrNull(i)?.trim().orEmpty())
-            }
+            val splitLines = translatedBuilder.toString().split("\n")
+            // Exigir tamaño exacto: evita guardar traducciones corridas si GTX fusionó/dividió líneas
+            if (splitLines.size != lines.size) return null
+            return splitLines.map { cleanLine(it) }
         }
-        return null
     }
 
     private fun translateViaGtxChunked(lines: List<String>, targetLang: String): List<String> {
-        val chunkSize = 20
+        val chunkSize = 15
         val chunks = lines.chunked(chunkSize)
         val result = mutableListOf<String>()
 
@@ -90,20 +92,21 @@ object LyricsTranslator {
             if (translatedChunk != null && translatedChunk.size == chunk.size) {
                 result.addAll(translatedChunk)
             } else {
-                result.addAll(chunk)
+                // Fallback línea por línea para bloques desalineados
+                for (line in chunk) {
+                    val single = if (line.isBlank()) listOf("") else translateViaGtx(listOf(line), targetLang)
+                    result.add(single?.firstOrNull() ?: line)
+                }
             }
         }
 
         return result
     }
 
-    /**
-     * Limpia cualquier residuo de etiquetas HTML, scripts, estilos o entidades.
-     */
     private fun cleanLine(text: String): String {
         return text
-            .replace(Regex("<!--[\\s\\S]*?-->"), "")
-            .replace(Regex("<[^>]*>"), "")
+            .replace(HTML_COMMENT_REGEX, "")
+            .replace(HTML_TAG_REGEX, "")
             .replace("&amp;", "&")
             .replace("&quot;", "\"")
             .replace("&#39;", "'")

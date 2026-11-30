@@ -3,7 +3,7 @@ package com.frito.music.ui.components
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -75,7 +75,7 @@ fun AddToYouTubePlaylistModal(
             LazyColumn(
                 modifier = Modifier.heightIn(max = 400.dp)
             ) {
-                items(playlists) { playlist ->
+                itemsIndexed(playlists, key = { index, playlist -> "${playlist.id}_$index" }) { _, playlist ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -131,9 +131,10 @@ fun AddToYouTubePlaylistModal(
         CreatePlaylistDialog(
             onDismiss = { showCreateDialog = false },
             onCreate = { title ->
-                streamViewModel.createYouTubePlaylist(title)
+                streamViewModel.createYouTubePlaylist(title, initialVideoId = videoId)
                 showCreateDialog = false
                 onPlaylistCreated()
+                onDismiss()
             }
         )
     }

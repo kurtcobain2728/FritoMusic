@@ -1,14 +1,17 @@
 package com.frito.music.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
@@ -34,6 +37,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -52,6 +56,7 @@ import com.frito.music.utils.LyricsTranslator
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun SyncedLyricsView(
@@ -64,9 +69,11 @@ fun SyncedLyricsView(
     title: String,
     artist: String,
     accentColor: Color,
+    isPlaying: Boolean = true,
+    playbackSpeed: Float = 1f,
     modifier: Modifier = Modifier
 ) {
-    var syncOffsetMs by remember { mutableStateOf(0L) }
+    var syncOffsetMs by remember(title, artist) { mutableLongStateOf(0L) }
     val effectivePositionMs = (positionMs + syncOffsetMs).coerceAtLeast(0L)
 
     Box(
@@ -111,18 +118,17 @@ fun SyncedLyricsView(
                                 lines = lyrics.lines,
                                 positionMs = effectivePositionMs,
                                 onSeekTo = onSeekTo,
-                                source = "LRCLIB",
+                                source = lyrics.source,
                                 syncOffsetMs = syncOffsetMs,
                                 onOffsetChange = { syncOffsetMs = it },
-                                accentColor = accentColor
+                                accentColor = accentColor,
+                                isPlaying = isPlaying,
+                                playbackSpeed = playbackSpeed
                             )
                         } else if (!lyrics.plainLyrics.isNullOrBlank()) {
                             PlainLyricsContent(
                                 plainLyrics = lyrics.plainLyrics,
-                                source = "LRCLIB",
-                                syncOffsetMs = syncOffsetMs,
-                                onOffsetChange = { syncOffsetMs = it },
-                                onRefresh = onRefresh
+                                source = lyrics.source
                             )
                         } else {
                             EmptyLyricsState(onRefresh = onRefresh, accentColor = accentColor)
@@ -257,10 +263,55 @@ private fun SyncedLyricsContent(
     source: String,
     syncOffsetMs: Long,
     onOffsetChange: (Long) -> Unit,
-    accentColor: Color
+    accentColor: Color,
+    isPlaying: Boolean,
+    playbackSpeed: Float
 ) {
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
+
+    // Reloj de fotogramas VSync (60/120 FPS) sincronizado con los ticks del reproductor
+    var anchorPositionMs by remember(lines) { mutableLongStateOf(positionMs) }
+    var anchorFrameMs by remember(lines) { mutableLongStateOf(-1L) }
+    val smoothPositionMsState = remember(lines) { mutableLongStateOf(positionMs) }
+    val latestPositionMs by rememberUpdatedState(positionMs)
+
+    LaunchedEffect(positionMs, isPlaying) {
+        val currentSmooth = smoothPositionMsState.longValue
+        val delta = positionMs - currentSmooth
+        if (!isPlaying || anchorFrameMs < 0L || abs(delta) > 180L) {
+            anchorPositionMs = positionMs
+            anchorFrameMs = -1L
+            smoothPositionMsState.longValue = positionMs
+        }
+    }
+
+    LaunchedEffect(isPlaying, playbackSpeed, lines) {
+        if (!isPlaying) {
+            anchorFrameMs = -1L
+            smoothPositionMsState.longValue = latestPositionMs
+            return@LaunchedEffect
+        }
+        anchorPositionMs = latestPositionMs
+        anchorFrameMs = -1L
+        while (true) {
+            withFrameMillis { frameMs ->
+                if (anchorFrameMs < 0L) {
+                    anchorFrameMs = frameMs
+                }
+                val projected = anchorPositionMs + ((frameMs - anchorFrameMs) * playbackSpeed).toLong()
+                val drift = latestPositionMs - projected
+                val corrected = if (abs(drift) in 16L..180L) {
+                    val nudge = drift / 4L
+                    anchorPositionMs += nudge
+                    projected + nudge
+                } else {
+                    projected
+                }
+                smoothPositionMsState.longValue = corrected.coerceAtLeast(0L)
+            }
+        }
+    }
 
     // Estado de traducción en tiempo real
     var translatedLines by remember { mutableStateOf<List<String>?>(null) }
@@ -290,10 +341,13 @@ private fun SyncedLyricsContent(
         }
     }
 
-    // Calcular índice activo
-    val activeIndex = remember(lines, positionMs) {
-        val idx = lines.indexOfLast { it.timestampMs <= positionMs }
-        if (idx >= 0) idx else 0
+    // Solo cambia cuando cambia de línea activa (evita recomponer todo el LazyColumn a 120 FPS)
+    val activeIndex by remember(lines) {
+        derivedStateOf {
+            val pos = smoothPositionMsState.longValue
+            val idx = lines.indexOfLast { it.timestampMs <= pos }
+            if (idx >= 0) idx else 0
+        }
     }
 
     // Detección de scroll manual por parte del usuario
@@ -319,13 +373,23 @@ private fun SyncedLyricsContent(
         listState.scrollToItem(0)
     }
 
-    // Auto-scroll fluido: centra suavemente la línea activa sin offsets negativos
+    // Auto-scroll interpolado suave por píxeles cuando la línea es visible
     LaunchedEffect(activeIndex, userHasScrolledManually) {
         if (!userHasScrolledManually && activeIndex in lines.indices) {
-            listState.animateScrollToItem(
-                index = activeIndex,
-                scrollOffset = 0
-            )
+            val visibleInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndex }
+            if (visibleInfo != null) {
+                if (abs(visibleInfo.offset) > 2) {
+                    listState.animateScrollBy(
+                        value = visibleInfo.offset.toFloat(),
+                        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
+                    )
+                }
+            } else {
+                listState.animateScrollToItem(
+                    index = activeIndex,
+                    scrollOffset = 0
+                )
+            }
         }
     }
 
@@ -347,37 +411,25 @@ private fun SyncedLyricsContent(
                 val isActive = index == activeIndex
                 val isPast = index < activeIndex
                 val translatedText = translatedLines?.getOrNull(index)
-
-                if (isActive) {
-                    val nextTimestamp = if (index + 1 < lines.size) {
-                        lines[index + 1].timestampMs
-                    } else {
-                        line.timestampMs + 4000L
-                    }
-
-                    ActiveLyricLineItem(
-                        line = line,
-                        positionMs = positionMs,
-                        nextTimestampMs = nextTimestamp,
-                        translatedText = translatedText,
-                        showTranslation = showTranslation,
-                        onClick = {
-                            onSeekTo(line.timestampMs)
-                            userHasScrolledManually = false
-                        }
-                    )
+                val nextTimestamp = if (index + 1 < lines.size) {
+                    lines[index + 1].timestampMs
                 } else {
-                    InactiveLyricLineItem(
-                        line = line,
-                        isPast = isPast,
-                        translatedText = translatedText,
-                        showTranslation = showTranslation,
-                        onClick = {
-                            onSeekTo(line.timestampMs)
-                            userHasScrolledManually = false
-                        }
-                    )
+                    line.timestampMs + 4000L
                 }
+
+                SyncedLyricLineRow(
+                    line = line,
+                    nextTimestampMs = nextTimestamp,
+                    isActive = isActive,
+                    isPast = isPast,
+                    positionMsProvider = { smoothPositionMsState.longValue },
+                    translatedText = translatedText,
+                    showTranslation = showTranslation,
+                    onClick = {
+                        onSeekTo(line.timestampMs)
+                        userHasScrolledManually = false
+                    }
+                )
             }
         }
 
@@ -419,9 +471,8 @@ private fun SyncedLyricsContent(
             }
         }
 
-        // ── BARRA FLOTANTE INFERIOR: SIEMPRE "LRCLIB 1/1" ──
         BottomFloatingControlBar(
-            source = "LRCLIB",
+            source = source,
             syncOffsetMs = syncOffsetMs,
             onOffsetChange = onOffsetChange,
             showTranslation = showTranslation,
@@ -435,27 +486,106 @@ private fun SyncedLyricsContent(
 }
 
 /**
- * Componente dedicado a la línea activa:
- * Calcula la duración real de canto y anima el progreso letra por letra
- * de forma continua a 60/120 FPS sin retrasos ni lentitud.
+ * Fila unificada de letra con escala por GPU (cero saltos de layout al cambiar de línea)
+ * y aislamiento del barrido karaoke a 60/120 FPS únicamente en la línea activa.
  */
 @Composable
-private fun ActiveLyricLineItem(
+private fun SyncedLyricLineRow(
     line: LyricLine,
-    positionMs: Long,
     nextTimestampMs: Long,
+    isActive: Boolean,
+    isPast: Boolean,
+    positionMsProvider: () -> Long,
     translatedText: String?,
     showTranslation: Boolean,
     onClick: () -> Unit
 ) {
-    val lineStart = line.timestampMs
-    val gap = (nextTimestampMs - lineStart).coerceAtLeast(500L)
-    val text = line.text.ifBlank { "♪" }
-    val totalChars = text.length
+    val lineScale by animateFloatAsState(
+        targetValue = if (isActive) 1.05f else 1.0f,
+        animationSpec = spring(
+            dampingRatio = 0.85f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "lyricLineScale"
+    )
+    val bgAlpha by animateFloatAsState(
+        targetValue = if (isActive) 0.07f else 0f,
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        label = "lyricLineBgAlpha"
+    )
+    val rawText = line.text.ifBlank { "♪" }
 
-    // El ser humano canta entre 75 y 100ms por carácter.
-    // Si hay una pausa musical larga (gap grande), la línea se canta a su velocidad
-    // normal y luego se mantiene 100% activa e iluminada en lugar de arrastrarse lento.
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .graphicsLayer {
+                scaleX = lineScale
+                scaleY = lineScale
+                transformOrigin = TransformOrigin(0f, 0.5f)
+            }
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color.White.copy(alpha = bgAlpha))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+    ) {
+        Column {
+            if (isActive) {
+                ActiveKaraokeText(
+                    text = rawText,
+                    lineStart = line.timestampMs,
+                    nextTimestampMs = nextTimestampMs,
+                    positionMsProvider = positionMsProvider
+                )
+            } else {
+                Text(
+                    text = rawText,
+                    color = if (isPast) Color.White.copy(alpha = 0.68f) else Color.White.copy(alpha = 0.32f),
+                    fontSize = 23.sp,
+                    fontWeight = if (isPast) FontWeight.Bold else FontWeight.SemiBold,
+                    lineHeight = 32.sp,
+                    letterSpacing = (-0.4).sp,
+                    textAlign = TextAlign.Start
+                )
+            }
+
+            if (showTranslation && !translatedText.isNullOrBlank() && translatedText != line.text) {
+                Spacer(modifier = Modifier.height(5.dp))
+                Text(
+                    text = translatedText,
+                    color = when {
+                        isActive -> Color(0xFF6EE7B7)
+                        isPast -> Color(0xFF6EE7B7).copy(alpha = 0.55f)
+                        else -> Color(0xFF6EE7B7).copy(alpha = 0.25f)
+                    },
+                    fontSize = if (isActive) 17.sp else 15.sp,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                    lineHeight = if (isActive) 23.sp else 20.sp,
+                    letterSpacing = (-0.2).sp,
+                    textAlign = TextAlign.Start
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Recompone únicamente el texto de la línea activa a 60/120 FPS sin interpolaciones redundantes,
+ * difuminando suavemente el carácter líder según la fracción sub-carácter.
+ */
+@Composable
+private fun ActiveKaraokeText(
+    text: String,
+    lineStart: Long,
+    nextTimestampMs: Long,
+    positionMsProvider: () -> Long
+) {
+    val totalChars = text.length
+    val gap = (nextTimestampMs - lineStart).coerceAtLeast(500L)
     val naturalSingDuration = (totalChars * 90L).coerceIn(1000L, 4000L)
     val actualDuration = if (gap < naturalSingDuration + 300L) {
         (gap - 100L).coerceAtLeast(500L)
@@ -463,22 +593,20 @@ private fun ActiveLyricLineItem(
         naturalSingDuration
     }
 
-    val elapsed = (positionMs - lineStart).coerceAtLeast(0L)
+    val currentPos = positionMsProvider()
+    val elapsed = (currentPos - lineStart).coerceAtLeast(0L)
     val rawProgress = (elapsed.toFloat() / actualDuration.toFloat()).coerceIn(0f, 1f)
 
-    // Interpolación continua que transforma los ticks en 60-120 FPS suaves
-    val smoothProgress by animateFloatAsState(
-        targetValue = rawProgress,
-        animationSpec = tween(durationMillis = 60, easing = LinearEasing),
-        label = "smoothLyricProgress"
-    )
+    val exactChars = totalChars * rawProgress
+    val fullCount = exactChars.toInt().coerceIn(0, totalChars)
+    val charFraction = (exactChars - fullCount).coerceIn(0f, 1f)
 
-    val sungCount = (totalChars * smoothProgress).toInt().coerceIn(0, totalChars)
-    val sungPart = text.take(sungCount)
-    val unsungPart = text.drop(sungCount)
+    val sungPart = text.take(fullCount)
+    val leadingChar = if (fullCount < totalChars) text.substring(fullCount, fullCount + 1) else ""
+    val unsungPart = if (fullCount + 1 < totalChars) text.substring(fullCount + 1) else ""
 
-    val annotatedText = remember(sungPart, unsungPart) {
-        buildAnnotatedString {
+    val annotatedText = buildAnnotatedString {
+        if (sungPart.isNotEmpty()) {
             withStyle(
                 SpanStyle(
                     color = Color.White,
@@ -492,105 +620,43 @@ private fun ActiveLyricLineItem(
             ) {
                 append(sungPart)
             }
-            if (unsungPart.isNotEmpty()) {
-                withStyle(
-                    SpanStyle(
-                        color = Color.White.copy(alpha = 0.38f),
-                        fontWeight = FontWeight.ExtraBold
+        }
+        if (leadingChar.isNotEmpty()) {
+            val leadAlpha = 0.38f + (0.62f * charFraction)
+            withStyle(
+                SpanStyle(
+                    color = Color.White.copy(alpha = leadAlpha),
+                    fontWeight = FontWeight.ExtraBold,
+                    shadow = Shadow(
+                        color = Color(0xFF1DB954).copy(alpha = 0.60f * charFraction),
+                        offset = Offset(0f, 1f),
+                        blurRadius = 16f
                     )
-                ) {
-                    append(unsungPart)
-                }
-            }
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color.White.copy(alpha = 0.06f))
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick
-            )
-    ) {
-        Column {
-            Text(
-                text = annotatedText,
-                fontSize = 28.sp,
-                fontWeight = FontWeight.ExtraBold,
-                lineHeight = 38.sp,
-                letterSpacing = (-0.5).sp,
-                textAlign = TextAlign.Start
-            )
-
-            if (showTranslation && !translatedText.isNullOrBlank() && translatedText != line.text) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = translatedText,
-                    color = Color(0xFF6EE7B7), // Mint green
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    lineHeight = 24.sp,
-                    letterSpacing = (-0.3).sp,
-                    textAlign = TextAlign.Start
                 )
+            ) {
+                append(leadingChar)
             }
         }
-    }
-}
-
-/**
- * Componente para líneas inactivas (pasadas o futuras):
- * Omitido al 100% por Compose durante la reproducción normal.
- */
-@Composable
-private fun InactiveLyricLineItem(
-    line: LyricLine,
-    isPast: Boolean,
-    translatedText: String?,
-    showTranslation: Boolean,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick
-            )
-    ) {
-        Column {
-            Text(
-                text = line.text.ifBlank { "♪" },
-                color = if (isPast) Color.White.copy(alpha = 0.68f) else Color.White.copy(alpha = 0.32f),
-                fontSize = 22.sp,
-                fontWeight = if (isPast) FontWeight.Bold else FontWeight.SemiBold,
-                lineHeight = 32.sp,
-                letterSpacing = (-0.4).sp,
-                textAlign = TextAlign.Start
-            )
-
-            if (showTranslation && !translatedText.isNullOrBlank() && translatedText != line.text) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = translatedText,
-                    color = if (isPast) Color(0xFF6EE7B7).copy(alpha = 0.55f) else Color(0xFF6EE7B7).copy(alpha = 0.25f),
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Normal,
-                    lineHeight = 20.sp,
-                    letterSpacing = (-0.2).sp,
-                    textAlign = TextAlign.Start
+        if (unsungPart.isNotEmpty()) {
+            withStyle(
+                SpanStyle(
+                    color = Color.White.copy(alpha = 0.38f),
+                    fontWeight = FontWeight.ExtraBold
                 )
+            ) {
+                append(unsungPart)
             }
         }
     }
+
+    Text(
+        text = annotatedText,
+        fontSize = 23.sp,
+        fontWeight = FontWeight.ExtraBold,
+        lineHeight = 32.sp,
+        letterSpacing = (-0.4).sp,
+        textAlign = TextAlign.Start
+    )
 }
 
 /**
@@ -605,6 +671,7 @@ private fun BottomFloatingControlBar(
     showTranslation: Boolean,
     isTranslating: Boolean,
     onToggleTranslation: () -> Unit,
+    showSyncControls: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -634,7 +701,7 @@ private fun BottomFloatingControlBar(
                 }
 
                 Text(
-                    text = "LRCLIB 1/1",
+                    text = source.ifBlank { "LRCLIB" },
                     color = Color.White,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Bold
@@ -684,89 +751,123 @@ private fun BottomFloatingControlBar(
                 }
             }
 
-            // Separador vertical
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .height(18.dp)
-                    .background(Color.White.copy(alpha = 0.20f))
-            )
+            if (showSyncControls) {
+                // Separador vertical
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(18.dp)
+                        .background(Color.White.copy(alpha = 0.20f))
+                )
 
-            // Calibrador de tiempo (Reloj, -, 0.0s, +)
-            Icon(
-                imageVector = Icons.Default.Schedule,
-                contentDescription = "Ajustar sincronización",
-                tint = Color.White.copy(alpha = 0.7f),
-                modifier = Modifier.size(16.dp)
-            )
+                // Calibrador de tiempo (Reloj, -, 0.0s, +)
+                Icon(
+                    imageVector = Icons.Default.Schedule,
+                    contentDescription = "Ajustar sincronización",
+                    tint = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.size(16.dp)
+                )
 
-            // Botón menos (-)
-            Icon(
-                imageVector = Icons.Default.Remove,
-                contentDescription = "Adelantar",
-                tint = Color.White.copy(alpha = 0.85f),
-                modifier = Modifier
-                    .size(18.dp)
-                    .clickable { onOffsetChange(syncOffsetMs - 500L) }
-            )
+                // Botón menos (-)
+                Icon(
+                    imageVector = Icons.Default.Remove,
+                    contentDescription = "Adelantar",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable { onOffsetChange(syncOffsetMs - 500L) }
+                )
 
-            // Texto de offset en segundos
-            val offsetSec = syncOffsetMs / 1000.0
-            val offsetText = String.format(Locale.US, "%.1fs", offsetSec)
-            Text(
-                text = if (syncOffsetMs > 0) "+$offsetText" else offsetText,
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
+                // Texto de offset en segundos
+                val offsetSec = syncOffsetMs / 1000.0
+                val offsetText = String.format(Locale.US, "%.1fs", offsetSec)
+                Text(
+                    text = if (syncOffsetMs > 0) "+$offsetText" else offsetText,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
 
-            // Botón más (+)
-            Icon(
-                imageVector = Icons.Default.Add,
-                contentDescription = "Atrasar",
-                tint = Color.White.copy(alpha = 0.85f),
-                modifier = Modifier
-                    .size(18.dp)
-                    .clickable { onOffsetChange(syncOffsetMs + 500L) }
-            )
+                // Botón más (+)
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = "Atrasar",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable { onOffsetChange(syncOffsetMs + 500L) }
+                )
+            }
         }
     }
 }
 
 /**
- * Fallback de texto plano con la misma barra inferior "LRCLIB 1/1"
+ * Fallback de texto plano con soporte real de traducción (sin calibrador de tiempo).
  */
 @Composable
 private fun PlainLyricsContent(
     plainLyrics: String,
-    source: String,
-    syncOffsetMs: Long,
-    onOffsetChange: (Long) -> Unit,
-    onRefresh: () -> Unit
+    source: String
 ) {
+    val coroutineScope = rememberCoroutineScope()
+    val plainLines = remember(plainLyrics) { plainLyrics.lines() }
+    var translatedLines by remember(plainLyrics) { mutableStateOf<List<String>?>(null) }
+    var isTranslating by remember { mutableStateOf(false) }
+    var showTranslation by remember { mutableStateOf(false) }
+
+    val onToggleTranslation: () -> Unit = {
+        if (showTranslation) {
+            showTranslation = false
+        } else if (translatedLines != null) {
+            showTranslation = true
+        } else {
+            coroutineScope.launch {
+                isTranslating = true
+                translatedLines = LyricsTranslator.translate(plainLines, targetLang = "es")
+                isTranslating = false
+                showTranslation = true
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 30.dp, bottom = 100.dp)
         ) {
-            item {
-                Text(
-                    text = plainLyrics,
-                    color = Color.White.copy(alpha = 0.90f),
-                    fontSize = 20.sp,
-                    lineHeight = 34.sp,
-                    fontWeight = FontWeight.Bold
-                )
+            items(plainLines.size) { index ->
+                val line = plainLines[index]
+                val translated = translatedLines?.getOrNull(index)
+                Column(modifier = Modifier.padding(bottom = 10.dp)) {
+                    Text(
+                        text = line.ifBlank { " " },
+                        color = Color.White.copy(alpha = 0.90f),
+                        fontSize = 20.sp,
+                        lineHeight = 30.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (showTranslation && !translated.isNullOrBlank() && translated != line) {
+                        Text(
+                            text = translated,
+                            color = Color(0xFF6EE7B7),
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
             }
         }
 
         BottomFloatingControlBar(
-            source = "LRCLIB",
-            syncOffsetMs = syncOffsetMs,
-            onOffsetChange = onOffsetChange,
-            showTranslation = false,
-            isTranslating = false,
-            onToggleTranslation = {},
+            source = source,
+            syncOffsetMs = 0L,
+            onOffsetChange = {},
+            showTranslation = showTranslation,
+            isTranslating = isTranslating,
+            onToggleTranslation = onToggleTranslation,
+            showSyncControls = false,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 16.dp)

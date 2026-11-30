@@ -1,17 +1,18 @@
 package com.frito.music.audio
 
-import android.content.Context
-
 import android.annotation.SuppressLint
+import android.content.Context
 
 object AudioEffectManagerProvider {
     @SuppressLint("StaticFieldLeak")
+    @Volatile
     private var equalizerManager: EqualizerManager? = null
 
     fun getManager(context: Context): EqualizerManager {
-        if (equalizerManager == null) {
-            equalizerManager = EqualizerManager(context.applicationContext)
+        return equalizerManager ?: synchronized(this) {
+            equalizerManager ?: EqualizerManager(context.applicationContext).also {
+                equalizerManager = it
+            }
         }
-        return equalizerManager!!
     }
 }

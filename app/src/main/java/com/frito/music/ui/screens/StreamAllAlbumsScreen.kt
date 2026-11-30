@@ -17,7 +17,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -53,6 +53,7 @@ fun StreamAllAlbumsScreen(
     val appColors = LocalAppColors.current
     val albums by streamViewModel.paginatedAlbums.collectAsState()
     val isLoadingMore by streamViewModel.isLoadingMoreAlbums.collectAsState()
+    val isLoadingHome by streamViewModel.isLoadingHome.collectAsState()
 
     val gridState = rememberSaveable(key = "stream_all_albums_grid", saver = LazyGridState.Saver) {
         LazyGridState()
@@ -110,7 +111,7 @@ fun StreamAllAlbumsScreen(
         }
 
         FritoPullRefresh(
-            isRefreshing = false,
+            isRefreshing = isLoadingHome,
             onRefresh = { streamViewModel.loadHomeContent(forceRefresh = true) },
             modifier = Modifier.fillMaxSize()
         ) {
@@ -137,9 +138,10 @@ fun StreamAllAlbumsScreen(
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(albums, key = { it.browseId }) { album ->
+                    itemsIndexed(albums, key = { index, album -> "${album.browseId}_$index" }) { _, album ->
                         AlbumCard(
                             album = album,
+                            modifier = Modifier.fillMaxWidth(),
                             onClick = { onAlbumClick(album.browseId) }
                         )
                     }

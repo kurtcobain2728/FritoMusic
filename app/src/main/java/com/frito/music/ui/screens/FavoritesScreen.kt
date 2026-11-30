@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -264,14 +265,19 @@ private fun FavoritesOfflineContent(
                 contentPadding = PaddingValues(start = 16.dp, top = 0.dp, end = 16.dp, bottom = 100.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(
+                itemsIndexed(
                     items = favoriteAudios,
-                    key = { it.path }
-                ) { audio ->
-                    val index = favoriteAudios.indexOf(audio)
-                    AudioFileRowUI(song = audio, isFavorite = true, appColors = appColors, onClick = {
-                        playerViewModel.playAudios(favoriteAudios, index)
-                    })
+                    key = { _, audio -> audio.path }
+                ) { index, audio ->
+                    AudioFileRowUI(
+                        song = audio,
+                        isFavorite = true,
+                        appColors = appColors,
+                        onToggleFavorite = { playerViewModel.toggleFavorite(audio.path) },
+                        onClick = {
+                            playerViewModel.playAudios(favoriteAudios, index)
+                        }
+                    )
                 }
             }
         }
@@ -289,13 +295,12 @@ private fun FavoritesOnlineContent(
     val likedIds by onlineLibraryViewModel.likedSongIds.collectAsState()
     val isLoading by onlineLibraryViewModel.isLoadingLiked.collectAsState()
     val error by onlineLibraryViewModel.onlineError.collectAsState()
+    val isLoggedIn by com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.collectAsState()
 
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, isLoggedIn) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME &&
-                com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn()
-            ) {
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME && isLoggedIn) {
                 onlineLibraryViewModel.loadLikedSongs()
             }
         }
@@ -304,7 +309,7 @@ private fun FavoritesOnlineContent(
     }
 
     when {
-        !com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn() -> {
+        !isLoggedIn -> {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Outlined.MusicNote, contentDescription = null, tint = appColors.textSecondary.copy(alpha = 0.5f), modifier = Modifier.size(80.dp))
@@ -328,7 +333,7 @@ private fun FavoritesOnlineContent(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 100.dp, top = 8.dp)
             ) {
-                items(likedSongs, key = { it.id }) { song ->
+                itemsIndexed(likedSongs, key = { index, song -> "${song.id}_$index" }) { _, song ->
                     OnlineLikedSongRow(
                         song = song,
                         isLiked = likedIds.contains(song.id),

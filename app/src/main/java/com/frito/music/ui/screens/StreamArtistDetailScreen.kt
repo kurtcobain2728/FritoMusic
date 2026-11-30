@@ -102,27 +102,65 @@ fun StreamArtistDetailScreen(
                 .background(appColors.background)
         ) {
             if (isLoading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = Color(0xFF1DB954))
-            }
-        } else if (errorMessage != null) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = errorMessage ?: "",
-                        color = Color.Red,
-                        modifier = Modifier.padding(16.dp)
+                Box(modifier = Modifier.fillMaxSize()) {
+                    CircularProgressIndicator(
+                        color = Color(0xFF1DB954),
+                        modifier = Modifier.align(Alignment.Center)
                     )
-                    Button(
-                        onClick = { streamViewModel.loadArtistDetails(artistId) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF1DB954)
-                        )
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 12.dp, start = 16.dp)
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(appColors.surface)
+                            .clickable { onBack() },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text("Reintentar")
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Volver",
+                            tint = appColors.textPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
                     }
                 }
-            }
+            } else if (errorMessage != null) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.align(Alignment.Center)
+                    ) {
+                        Text(
+                            text = errorMessage ?: "",
+                            color = Color.Red,
+                            modifier = Modifier.padding(16.dp)
+                        )
+                        Button(
+                            onClick = { streamViewModel.loadArtistDetails(artistId) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF1DB954)
+                            )
+                        ) {
+                            Text("Reintentar", color = Color.White)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 12.dp, start = 16.dp)
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(appColors.surface)
+                            .clickable { onBack() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Volver",
+                            tint = appColors.textPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
         } else if (artistPage != null) {
             val page = artistPage!!
             val artist = page.artist
@@ -184,7 +222,7 @@ fun StreamArtistDetailScreen(
                         }
                         Box(
                             modifier = Modifier
-                                .padding(top = 48.dp, start = 16.dp)
+                                .padding(top = 12.dp, start = 16.dp)
                                 .size(40.dp)
                                 .clip(CircleShape)
                                 .background(Color.Black.copy(alpha = 0.5f))
@@ -205,9 +243,9 @@ fun StreamArtistDetailScreen(
                                 .align(Alignment.BottomCenter)
                                 .background(
                                     Brush.verticalGradient(
-                                        colors = listOf(Color.Transparent, appColors.background),
-                                        startY = 0f,
-                                        endY = Float.POSITIVE_INFINITY
+                                        0f to Color.Transparent,
+                                        0.45f to appColors.background.copy(alpha = 0.72f),
+                                        1f to appColors.background
                                     )
                                 )
                         )
@@ -218,7 +256,7 @@ fun StreamArtistDetailScreen(
                         ) {
                             Text(
                                 text = artist.title,
-                                color = Color.White,
+                                color = appColors.textPrimary,
                                 fontSize = 32.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
@@ -230,7 +268,7 @@ fun StreamArtistDetailScreen(
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = statsText,
-                                    color = Color.White.copy(alpha = 0.82f),
+                                    color = appColors.textSecondary,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium
                                 )
@@ -253,10 +291,11 @@ fun StreamArtistDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         // Subscribe / Unsubscribe Button
+                        val subContentColor = if (isSubscribed) appColors.textPrimary else Color.White
                         Surface(
                             shape = RoundedCornerShape(24.dp),
-                            color = if (isSubscribed) Color.White.copy(alpha = 0.12f) else Color(0xFFFF0000),
-                            border = if (isSubscribed) BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)) else null,
+                            color = if (isSubscribed) appColors.surface else Color(0xFFFF0000),
+                            border = if (isSubscribed) BorderStroke(1.dp, appColors.textSecondary.copy(alpha = 0.25f)) else null,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(24.dp))
                                 .clickable(enabled = !isSubscribing) {
@@ -278,7 +317,7 @@ fun StreamArtistDetailScreen(
                             ) {
                                 if (isSubscribing) {
                                     CircularProgressIndicator(
-                                        color = Color.White,
+                                        color = subContentColor,
                                         strokeWidth = 2.dp,
                                         modifier = Modifier.size(16.dp)
                                     )
@@ -286,13 +325,13 @@ fun StreamArtistDetailScreen(
                                     Icon(
                                         imageVector = if (isSubscribed) Icons.Rounded.Check else Icons.Rounded.Subscriptions,
                                         contentDescription = null,
-                                        tint = Color.White,
+                                        tint = subContentColor,
                                         modifier = Modifier.size(17.dp)
                                     )
                                 }
                                 Text(
                                     text = if (isSubscribed) "Suscrito" else "Suscribirse",
-                                    color = Color.White,
+                                    color = subContentColor,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -302,8 +341,8 @@ fun StreamArtistDetailScreen(
                         // Favorite Star Button
                         Surface(
                             shape = RoundedCornerShape(24.dp),
-                            color = if (isFavorite) Color(0xFFFFD700).copy(alpha = 0.15f) else Color.White.copy(alpha = 0.08f),
-                            border = BorderStroke(1.dp, if (isFavorite) Color(0xFFFFD700) else Color.White.copy(alpha = 0.2f)),
+                            color = if (isFavorite) Color(0xFFFFD700).copy(alpha = 0.15f) else appColors.surface,
+                            border = BorderStroke(1.dp, if (isFavorite) Color(0xFFFFD700) else appColors.textSecondary.copy(alpha = 0.25f)),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(24.dp))
                                 .clickable {
@@ -381,7 +420,7 @@ fun StreamArtistDetailScreen(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
-                                items(albums, key = { it.browseId }) { album ->
+                                itemsIndexed(albums, key = { index, album -> "${album.browseId}_$index" }) { _, album ->
                                     StreamAlbumCard(
                                         title = album.title,
                                         subtitle = album.artists?.joinToString(", ") { it.name } ?: "Álbum",
@@ -428,7 +467,7 @@ fun StreamArtistDetailScreen(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            items(officialVideos, key = { "artist_video_${it.id}" }) { videoSong ->
+                            itemsIndexed(officialVideos, key = { index, videoSong -> "artist_video_${videoSong.id}_$index" }) { _, videoSong ->
                                 StreamVideoCard(
                                     title = videoSong.title,
                                     subtitle = videoSong.artists.joinToString(", ") { it.name }.ifEmpty { artist.title },
@@ -485,7 +524,7 @@ fun StreamArtistDetailScreen(
                                     contentPadding = PaddingValues(horizontal = 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(16.dp)
                                 ) {
-                                    items(relatedArtists, key = { it.id }) { relatedArtist ->
+                                    itemsIndexed(relatedArtists, key = { index, relatedArtist -> "${relatedArtist.id}_$index" }) { _, relatedArtist ->
                                         StreamRelatedArtistCard(
                                             title = relatedArtist.title,
                                             imageUrl = relatedArtist.thumbnail,
@@ -510,7 +549,7 @@ fun StreamArtistDetailScreen(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            items(fallbackRelatedArtists, key = { it.id }) { relatedArtist ->
+                            itemsIndexed(fallbackRelatedArtists, key = { index, relatedArtist -> "fallback_${relatedArtist.id}_$index" }) { _, relatedArtist ->
                                 StreamRelatedArtistCard(
                                     title = relatedArtist.title,
                                     imageUrl = relatedArtist.thumbnail,
@@ -740,7 +779,7 @@ fun ArtistBioCard(
     LaunchedEffect(artistName, initialBio) {
         if (bioText.isNullOrBlank()) {
             isLoadingBio = true
-            bioText = fetchWikipediaBio(artistName)
+            bioText = com.frito.music.data.repository.ArtistBioRepository.fetchWikipediaBio(artistName)
             isLoadingBio = false
         }
     }
@@ -761,8 +800,8 @@ fun ArtistBioCard(
 
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = Color.White.copy(alpha = 0.05f),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                color = appColors.surface,
+                border = BorderStroke(1.dp, appColors.textSecondary.copy(alpha = 0.14f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -852,36 +891,4 @@ fun ArtistBioCard(
     }
 }
 
-suspend fun fetchWikipediaBio(artistName: String): String? = withContext(Dispatchers.IO) {
-    val cleanName = artistName
-        .replace(Regex("(?i)\\s*-\\s*topic\\b"), "")
-        .replace(Regex("(?i)\\s*vevo\\b"), "")
-        .trim()
-    if (cleanName.isBlank()) return@withContext null
-
-    fun queryWiki(lang: String, queryTitle: String): String? {
-        return try {
-            val encoded = java.net.URLEncoder.encode(queryTitle.replace(" ", "_"), "UTF-8")
-            val url = java.net.URL("https://$lang.wikipedia.org/api/rest_v1/page/summary/$encoded")
-            val conn = url.openConnection() as java.net.HttpURLConnection
-            conn.setRequestProperty("User-Agent", "FritoMusic/1.0 (Android; contact@frito.music)")
-            conn.connectTimeout = 4000
-            conn.readTimeout = 4000
-            if (conn.responseCode == 200) {
-                val json = conn.inputStream.bufferedReader().use { it.readText() }
-                val obj = org.json.JSONObject(json)
-                obj.optString("extract").takeIf { it.isNotBlank() }
-            } else null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    queryWiki("es", cleanName)
-        ?: queryWiki("es", "$cleanName (banda)")
-        ?: queryWiki("es", "$cleanName (músico)")
-        ?: queryWiki("en", cleanName)
-        ?: queryWiki("en", "$cleanName (band)")
-        ?: queryWiki("en", "$cleanName (musician)")
-}
 

@@ -225,7 +225,9 @@ fun CrossfadeSettingsScreen(
                                 onValueChange = { newValue ->
                                     val sec = newValue.roundToInt().coerceIn(1, 12)
                                     duration = sec
-                                    CrossfadePreferences.setDurationSeconds(context, sec)
+                                },
+                                onValueChangeFinished = {
+                                    CrossfadePreferences.setDurationSeconds(context, duration)
                                 },
                                 valueRange = 1f..12f,
                                 steps = 10,

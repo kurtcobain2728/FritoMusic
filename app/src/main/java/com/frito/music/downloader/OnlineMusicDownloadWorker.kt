@@ -17,17 +17,19 @@ import com.frito.music.MainActivity
 import com.frito.music.data.network.yt.PlaybackHttpClient
 import com.frito.music.data.network.yt.StreamClientUtils
 import com.frito.music.data.network.yt.YouTubeRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
-import java.util.concurrent.TimeUnit
+import java.io.OutputStream
+import java.util.Locale
+import java.util.UUID
 
 class OnlineMusicDownloadWorker(
     appContext: Context,
@@ -45,6 +47,7 @@ class OnlineMusicDownloadWorker(
         const val KEY_ALBUM_NAME = "album_name"
         const val KEY_TRACK_NUMBER = "track_number"
         const val KEY_TOTAL_TRACKS = "total_tracks"
+        const val KEY_CONTINUE_ON_ERROR = "continue_on_error"
 
         const val CHANNEL_ID = "frito_music_downloads"
         const val CHANNEL_ID_COMPLETE = "frito_music_downloads_complete"
@@ -106,8 +109,21 @@ class OnlineMusicDownloadWorker(
         val totalTracks = inputData.getInt(KEY_TOTAL_TRACKS, 0).let { if (it > 0) it else null }
             ?: inputData.getInt("totalTracks", 0).let { if (it > 0) it else null }
 
-        val notificationId = Math.abs((videoId.ifEmpty { trackName }).hashCode())
+        val notificationId = safeNotificationId(videoId.ifEmpty { trackName })
         return createForegroundInfo(notificationId, trackName, artistName, trackNumber, totalTracks)
+    }
+
+    private fun safeNotificationId(key: String): Int = (key.hashCode() and 0x7FFFFFFF) + 1000
+
+    private fun inferExtensionFromUrl(url: String, defaultExt: String = "webm"): String {
+        val lower = url.lowercase(Locale.US)
+        return when {
+            lower.contains("audio/mp4") || lower.contains("audio%2fmp4") ||
+                lower.contains("itag=140") || lower.contains("itag=141") || lower.contains("itag=139") -> "m4a"
+            lower.contains("audio/webm") || lower.contains("audio%2fwebm") ||
+                lower.contains("itag=251") || lower.contains("itag=250") || lower.contains("itag=249") -> "webm"
+            else -> defaultExt
+        }
     }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -146,6 +162,7 @@ class OnlineMusicDownloadWorker(
         val qualityStr = inputData.getString(KEY_QUALITY)
             ?: inputData.getString("quality")
             ?: "normal"
+        val continueOnError = inputData.getBoolean(KEY_CONTINUE_ON_ERROR, false)
 
         val quality = when (qualityStr.lowercase()) {
             "flac", "high", "lossless" -> OnlineQuality.HIGH
@@ -154,7 +171,7 @@ class OnlineMusicDownloadWorker(
         }
 
         createNotificationChannels(applicationContext)
-        val notificationId = Math.abs((videoId.ifEmpty { trackName }).hashCode())
+        val notificationId = safeNotificationId(videoId.ifEmpty { trackName })
         val completionNotificationId = notificationId + 100000
 
         runCatching {
@@ -164,7 +181,7 @@ class OnlineMusicDownloadWorker(
         }
 
         // Informar nombre y estado inicial para el Gestor de Descargas inmediatamente
-        setProgressAsync(
+        setProgress(
             workDataOf(
                 PROGRESS to 0,
                 "trackName" to trackName,
@@ -177,7 +194,7 @@ class OnlineMusicDownloadWorker(
         )
 
         val tempDir = File(applicationContext.cacheDir, "online_downloads").apply { mkdirs() }
-        val tempFile = File(tempDir, "temp_${System.currentTimeMillis()}.tmp")
+        val tempFile = File(tempDir, "temp_${UUID.randomUUID()}.tmp")
 
         try {
             val resolvingText = if (trackNumber != null && totalTracks != null && totalTracks > 1) {
@@ -199,157 +216,138 @@ class OnlineMusicDownloadWorker(
                 val err = resolvedResult.exceptionOrNull()?.message ?: "No se pudo obtener enlace de descarga"
                 Log.e(TAG, "Fallo al resolver track: $err")
                 showErrorNotification(completionNotificationId, trackName, artistName, err)
-                return@withContext Result.failure(
-                    workDataOf(
-                        "error" to err,
-                        "trackName" to trackName,
-                        "artistName" to artistName
-                    )
+                val failureData = workDataOf(
+                    "error" to err,
+                    "failed" to true,
+                    "trackName" to trackName,
+                    "artistName" to artistName
                 )
+                return@withContext if (continueOnError) Result.success(failureData) else Result.failure(failureData)
             }
 
             val resolved = resolvedResult.getOrThrow()
-            val finalExtension = resolved.extension
-
-            // Cliente OkHttp para carátulas y fuentes no-YouTube
-            val client = OkHttpClient.Builder()
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .build()
+            var finalExtension = resolved.extension
 
             var downloadUrl = resolved.streamUrl
             val streamHost = downloadUrl.toHttpUrlOrNull()?.host
-            var isYouTubeHost = streamHost != null && StreamClientUtils.isYouTubeMediaHost(streamHost)
+            val isYouTubeHost = streamHost != null && StreamClientUtils.isYouTubeMediaHost(streamHost)
 
             // Si es un host de YouTube, limpiar cualquier parámetro 'range' preexistente en la URL para evitar conflicto con la cabecera Range
             if (isYouTubeHost) {
                 downloadUrl = downloadUrl.toHttpUrlOrNull()?.newBuilder()?.removeAllQueryParameters("range")?.build()?.toString() ?: downloadUrl
             }
 
+            suspend fun copyStreamWithProgress(
+                stream: InputStream,
+                output: OutputStream,
+                initialDownloaded: Long,
+                expectedTotalBytes: Long,
+                progressState: LongArray
+            ): Long {
+                // progressState[0] = totalDownloaded, progressState[1] = lastUpdateMs, progressState[2] = lastBytes
+                progressState[0] = initialDownloaded
+                val totalMb = if (expectedTotalBytes > 0) expectedTotalBytes / (1024f * 1024f) else 0f
+                val buffer = ByteArray(8192)
+                var read: Int
+                while (stream.read(buffer).also { read = it } != -1) {
+                    if (!coroutineContext.isActive || isStopped) {
+                        throw CancellationException("Descarga cancelada")
+                    }
+                    output.write(buffer, 0, read)
+                    progressState[0] += read
+
+                    val now = System.currentTimeMillis()
+                    if (now - progressState[1] > 700L) {
+                        val elapsedSec = (now - progressState[1]) / 1000f
+                        val deltaBytes = progressState[0] - progressState[2]
+                        val speedKbps = if (elapsedSec > 0f) (deltaBytes / 1024f) / elapsedSec else 0f
+                        val speedText = if (speedKbps > 1024f) {
+                            String.format(Locale.US, "%.1f MB/s", speedKbps / 1024f)
+                        } else {
+                            String.format(Locale.US, "%.0f KB/s", speedKbps)
+                        }
+                        val downloadedMb = progressState[0] / (1024f * 1024f)
+                        val percent = if (expectedTotalBytes > 0) {
+                            ((progressState[0] * 100) / expectedTotalBytes).toInt().coerceIn(0, 99)
+                        } else 0
+
+                        progressState[1] = now
+                        progressState[2] = progressState[0]
+
+                        setProgress(
+                            workDataOf(
+                                PROGRESS to percent,
+                                DOWNLOADED_MB to downloadedMb,
+                                TOTAL_MB to totalMb,
+                                SPEED to speedText,
+                                "trackName" to trackName,
+                                TRACK_NAME to trackName,
+                                ARTIST_NAME to artistName
+                            )
+                        )
+                        val progressText = if (totalMb > 0f) {
+                            String.format(Locale.US, "%.1f / %.1f MB", downloadedMb, totalMb)
+                        } else {
+                            String.format(Locale.US, "%.1f MB", downloadedMb)
+                        }
+                        updateNotification(notificationId, trackName, percent, 100, progressText, speedText, artistName, trackNumber, totalTracks)
+                    }
+                }
+                return progressState[0]
+            }
+
             suspend fun downloadToFile(url: String, isYt: Boolean, file: File): Long {
                 val httpUrl = url.toHttpUrlOrNull() ?: throw Exception("URL inválida")
                 val clen = httpUrl.queryParameter("clen")?.toLongOrNull()?.takeIf { it > 0 } ?: -1L
+                val progressState = longArrayOf(0L, System.currentTimeMillis(), 0L)
 
                 if (isYt && clen > 0) {
                     // Descarga por fragmentos (chunks) de 1 MB para YouTube:
                     // Simula el buffer de un reproductor legítimo y evita que el CDN bloquee con HTTP 403
                     val chunkSize = 1024 * 1024L
                     var start = 0L
-                    var totalDownloaded = 0L
-                    var lastUpdate = 0L
-                    var lastBytes = 0L
-                    val totalMb = clen / (1024f * 1024f)
 
                     FileOutputStream(file).use { output ->
                         while (start < clen) {
-                            if (!isActive || isStopped) throw Exception("Descarga cancelada")
+                            if (!coroutineContext.isActive || isStopped) {
+                                throw CancellationException("Descarga cancelada")
+                            }
                             val end = minOf(start + chunkSize - 1, clen - 1)
                             val request = Request.Builder()
                                 .url(url)
                                 .header("Range", "bytes=$start-$end")
                                 .build()
 
-                            val response = PlaybackHttpClient.client.newCall(request).execute()
-                            if (!response.isSuccessful) {
-                                throw Exception("HTTP ${response.code}")
-                            }
-
-                            val body = response.body ?: throw Exception("Cuerpo de respuesta vacío")
-                            body.byteStream().use { stream ->
-                                val buffer = ByteArray(8192)
-                                var read: Int
-                                while (stream.read(buffer).also { read = it } != -1) {
-                                    if (!isActive || isStopped) throw Exception("Descarga cancelada")
-                                    output.write(buffer, 0, read)
-                                    totalDownloaded += read
-
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastUpdate > 700) {
-                                        val elapsedSec = (now - lastUpdate) / 1000f
-                                        val speedKbps = if (elapsedSec > 0) ((totalDownloaded - lastBytes) / 1024f) / elapsedSec else 0f
-                                        val speedText = if (speedKbps > 1024) String.format("%.1f MB/s", speedKbps / 1024f) else String.format("%.0f KB/s", speedKbps)
-                                        val downloadedMb = totalDownloaded / (1024f * 1024f)
-                                        val percent = ((totalDownloaded * 100) / clen).toInt().coerceIn(0, 99)
-
-                                        lastUpdate = now
-                                        lastBytes = totalDownloaded
-
-                                        setProgressAsync(
-                                            workDataOf(
-                                                PROGRESS to percent,
-                                                DOWNLOADED_MB to downloadedMb,
-                                                TOTAL_MB to totalMb,
-                                                SPEED to speedText,
-                                                "trackName" to trackName,
-                                                TRACK_NAME to trackName,
-                                                ARTIST_NAME to artistName
-                                            )
-                                        )
-                                        val progressText = String.format("%.1f / %.1f MB", downloadedMb, totalMb)
-                                        updateNotification(notificationId, trackName, percent, 100, progressText, speedText, artistName, trackNumber, totalTracks)
-                                    }
+                            PlaybackHttpClient.client.newCall(request).execute().use { response ->
+                                if (!response.isSuccessful) {
+                                    throw Exception("HTTP ${response.code}")
+                                }
+                                response.body.byteStream().use { stream ->
+                                    copyStreamWithProgress(stream, output, progressState[0], clen, progressState)
                                 }
                             }
                             start = end + 1
                         }
                     }
-                    return totalDownloaded
+                    return progressState[0]
                 } else {
                     // Descarga directa continua para Saavn, Qobuz o streams sin clen
-                    val httpClient = if (isYt) PlaybackHttpClient.client else client
                     val requestBuilder = Request.Builder().url(url)
                     if (!isYt) {
                         requestBuilder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                     }
-                    val response = httpClient.newCall(requestBuilder.build()).execute()
-                    if (!response.isSuccessful) {
-                        throw Exception("HTTP ${response.code}")
-                    }
-                    val body = response.body ?: throw Exception("Cuerpo de respuesta vacío")
-                    val totalBytes = body.contentLength()
-                    val totalMb = if (totalBytes > 0) totalBytes / (1024f * 1024f) else 0f
-                    var totalDownloaded = 0L
-                    var lastUpdate = 0L
-                    var lastBytes = 0L
-
-                    FileOutputStream(file).use { output ->
-                        body.byteStream().use { stream ->
-                            val buffer = ByteArray(8192)
-                            var read: Int
-                            while (stream.read(buffer).also { read = it } != -1) {
-                                if (!isActive || isStopped) throw Exception("Descarga cancelada")
-                                output.write(buffer, 0, read)
-                                totalDownloaded += read
-
-                                val now = System.currentTimeMillis()
-                                if (now - lastUpdate > 700) {
-                                    val elapsedSec = (now - lastUpdate) / 1000f
-                                    val speedKbps = if (elapsedSec > 0) ((totalDownloaded - lastBytes) / 1024f) / elapsedSec else 0f
-                                    val speedText = if (speedKbps > 1024) String.format("%.1f MB/s", speedKbps / 1024f) else String.format("%.0f KB/s", speedKbps)
-                                    val downloadedMb = totalDownloaded / (1024f * 1024f)
-                                    val percent = if (totalBytes > 0) ((totalDownloaded * 100) / totalBytes).toInt().coerceIn(0, 99) else 0
-
-                                    lastUpdate = now
-                                    lastBytes = totalDownloaded
-
-                                    setProgressAsync(
-                                        workDataOf(
-                                            PROGRESS to percent,
-                                            DOWNLOADED_MB to downloadedMb,
-                                            TOTAL_MB to totalMb,
-                                            SPEED to speedText,
-                                            "trackName" to trackName,
-                                            TRACK_NAME to trackName,
-                                            ARTIST_NAME to artistName
-                                        )
-                                    )
-                                    val progressText = if (totalMb > 0) String.format("%.1f / %.1f MB", downloadedMb, totalMb) else String.format("%.1f MB", downloadedMb)
-                                    updateNotification(notificationId, trackName, percent, 100, progressText, speedText, artistName, trackNumber, totalTracks)
-                                }
+                    PlaybackHttpClient.client.newCall(requestBuilder.build()).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw Exception("HTTP ${response.code}")
+                        }
+                        val totalBytes = response.body.contentLength()
+                        FileOutputStream(file).use { output ->
+                            response.body.byteStream().use { stream ->
+                                copyStreamWithProgress(stream, output, 0L, totalBytes, progressState)
                             }
                         }
                     }
-                    return totalDownloaded
+                    return progressState[0]
                 }
             }
 
@@ -358,6 +356,7 @@ class OnlineMusicDownloadWorker(
                 downloadToFile(downloadUrl, isYouTubeHost, tempFile)
                 downloadSuccess = true
             } catch (e: Exception) {
+                if (e is CancellationException || isStopped) throw e
                 Log.w(TAG, "Descarga inicial falló: ${e.message}. Probando fallback...")
                 tempFile.delete()
 
@@ -369,8 +368,10 @@ class OnlineMusicDownloadWorker(
                             val isYtFallback = StreamClientUtils.isYouTubeMediaHost(newPipeUrl.toHttpUrlOrNull()?.host.orEmpty())
                             val cleanFallback = newPipeUrl.toHttpUrlOrNull()?.newBuilder()?.removeAllQueryParameters("range")?.build()?.toString() ?: newPipeUrl
                             downloadToFile(cleanFallback, isYtFallback, tempFile)
+                            finalExtension = inferExtensionFromUrl(cleanFallback, finalExtension)
                             downloadSuccess = true
                         } catch (e2: Exception) {
+                            if (e2 is CancellationException || isStopped) throw e2
                             Log.w(TAG, "Fallback NewPipe falló: ${e2.message}")
                             tempFile.delete()
                         }
@@ -383,8 +384,10 @@ class OnlineMusicDownloadWorker(
                     if (saavn != null && saavn.streamUrl.isNotBlank()) {
                         try {
                             downloadToFile(saavn.streamUrl, false, tempFile)
+                            finalExtension = saavn.extension
                             downloadSuccess = true
                         } catch (e3: Exception) {
+                            if (e3 is CancellationException || isStopped) throw e3
                             Log.w(TAG, "Fallback Saavn falló: ${e3.message}")
                             tempFile.delete()
                         }
@@ -416,7 +419,7 @@ class OnlineMusicDownloadWorker(
                 )
             }
 
-            // Mover al destino final en Almacenamiento Principal / FritoMusic / <Artista> / [<Álbum>/] <01 - Canción>.<ext>
+            // Mover al destino final (directo con fallback a MediaStore Scoped Storage)
             val destinationFile = StorageUtils.createDirectAudioFile(
                 artistName = artistName,
                 trackName = trackName,
@@ -425,38 +428,64 @@ class OnlineMusicDownloadWorker(
                 trackNumber = trackNumber,
                 context = applicationContext
             )
-            tempFile.copyTo(destinationFile, overwrite = true)
+            val savedDirect = runCatching {
+                tempFile.copyTo(destinationFile, overwrite = true)
+                true
+            }.getOrElse { ex ->
+                Log.w(TAG, "Escritura directa falló (${ex.message}); usando MediaStore fallback")
+                false
+            }
+            var finalSavedUriString = destinationFile.absolutePath
+            var savedFileBytes = tempFile.length()
+            if (!savedDirect) {
+                val streamPair = StorageUtils.createAudioFileStream(
+                    context = applicationContext,
+                    artistName = artistName,
+                    albumName = albumName,
+                    trackName = trackName,
+                    extension = finalExtension
+                ) ?: throw IOException("No se pudo crear archivo de salida en almacenamiento")
+                val (destUri, outStream) = streamPair
+                try {
+                    outStream.use { output ->
+                        tempFile.inputStream().use { input -> input.copyTo(output) }
+                    }
+                    StorageUtils.commitAudioFile(applicationContext, destUri)
+                    finalSavedUriString = destUri.toString()
+                } catch (ex: Exception) {
+                    StorageUtils.deleteAudioFile(applicationContext, destUri)
+                    throw ex
+                }
+            } else {
+                savedFileBytes = destinationFile.length()
+            }
             tempFile.delete()
 
-            // 1. Descargar y guardar la carátula en máxima resolución HD (1200x1200 / 1080p)
+            // 1. Descargar y guardar la carátula en máxima resolución HD (solo cuando la carpeta es escribible directamente)
             val targetCoverUrl = getHighResCoverUrl(albumArtUrl, resolved.artworkUrl, videoId)
-
-            if (!targetCoverUrl.isNullOrBlank()) {
+            if (savedDirect && !targetCoverUrl.isNullOrBlank()) {
                 runCatching {
-                    var artRequest = Request.Builder()
-                        .url(targetCoverUrl)
-                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                        .build()
-                    var artResponse = client.newCall(artRequest).execute()
-
-                    // Si maxresdefault da 404 (algunos videos no tienen miniatura 1080p), fallback a hqdefault
-                    if (!artResponse.isSuccessful && targetCoverUrl.contains("maxresdefault.jpg")) {
-                        val fallbackUrl = targetCoverUrl.replace("maxresdefault.jpg", "hqdefault.jpg")
-                        artRequest = Request.Builder()
-                            .url(fallbackUrl)
+                    fun fetchCoverBytes(url: String): ByteArray? {
+                        val req = Request.Builder()
+                            .url(url)
                             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                             .build()
-                        artResponse = client.newCall(artRequest).execute()
+                        return PlaybackHttpClient.client.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) resp.body.bytes() else null
+                        }
                     }
 
-                    if (artResponse.isSuccessful) {
-                        val artBytes = artResponse.body?.bytes()
-                        if (artBytes != null && artBytes.isNotEmpty()) {
-                            val folderCoverFile = File(destinationFile.parentFile, "cover.jpg")
-                            if (!folderCoverFile.exists()) {
-                                folderCoverFile.writeBytes(artBytes)
-                                Log.d(TAG, "Carátula HD guardada para el álbum: ${folderCoverFile.absolutePath} (${artBytes.size / 1024} KB)")
-                            }
+                    val artBytes = fetchCoverBytes(targetCoverUrl)
+                        ?: if (targetCoverUrl.contains("maxresdefault.jpg")) {
+                            fetchCoverBytes(targetCoverUrl.replace("maxresdefault.jpg", "hqdefault.jpg"))
+                        } else null
+
+                    if (artBytes != null && artBytes.isNotEmpty()) {
+                        val coverName = if (albumName.isNotBlank()) "cover.jpg" else "${destinationFile.nameWithoutExtension}.jpg"
+                        val coverFile = File(destinationFile.parentFile, coverName)
+                        if (!coverFile.exists()) {
+                            coverFile.writeBytes(artBytes)
+                            Log.d(TAG, "Carátula HD guardada: ${coverFile.absolutePath} (${artBytes.size / 1024} KB)")
                         }
                     }
                 }.onFailure {
@@ -467,46 +496,29 @@ class OnlineMusicDownloadWorker(
             // 2. Descargar y guardar la letra sincronizada (.lrc) para reproducción 100% OFFLINE
             runCatching {
                 val lyricsRepo = com.frito.music.data.repository.LyricsRepository(applicationContext)
-                val lyrics = lyricsRepo.getLyrics(
+                lyricsRepo.getLyrics(
                     title = trackName,
                     artist = artistName,
                     videoId = videoId.takeIf { it.isNotBlank() },
-                    localFilePath = destinationFile.absolutePath
+                    localFilePath = if (savedDirect) destinationFile.absolutePath else null
                 )
-                if (lyrics != null) {
-                    val lrcFile = File(destinationFile.parentFile, "${destinationFile.nameWithoutExtension}.lrc")
-                    val lrcContent = if (lyrics.lines.isNotEmpty()) {
-                        val sb = StringBuilder()
-                        lyrics.lines.forEach { line ->
-                            val min = line.timestampMs / 60000
-                            val sec = (line.timestampMs % 60000) / 1000
-                            val hundredths = (line.timestampMs % 1000) / 10
-                            sb.append(String.format("[%02d:%02d.%02d]%s\n", min, sec, hundredths, line.text))
-                        }
-                        sb.toString()
-                    } else {
-                        lyrics.plainLyrics ?: ""
-                    }
-                    if (lrcContent.isNotBlank() && !lrcFile.exists()) {
-                        lrcFile.writeText(lrcContent)
-                        Log.d(TAG, "Letra sincronizada descargada y guardada en: ${lrcFile.absolutePath}")
-                    }
-                }
             }.onFailure {
                 Log.w(TAG, "No se pudo obtener letra para $trackName: ${it.message}")
             }
 
-            // 3. Indexar en MediaStore con metadatos para que aparezca de inmediato en "Inicio"
-            StorageUtils.scanAudioFile(
-                context = applicationContext,
-                file = destinationFile,
-                title = trackName,
-                artist = artistName,
-                album = albumName.ifEmpty { artistName },
-                trackNumber = trackNumber
-            )
+            // 3. Indexar en MediaStore con metadatos si se guardó directo
+            if (savedDirect) {
+                StorageUtils.scanAudioFile(
+                    context = applicationContext,
+                    file = destinationFile,
+                    title = trackName,
+                    artist = artistName,
+                    album = albumName.ifEmpty { artistName },
+                    trackNumber = trackNumber
+                )
+            }
 
-            Log.d(TAG, "Descarga completada y guardada en: ${destinationFile.absolutePath}")
+            Log.d(TAG, "Descarga completada y guardada en: $finalSavedUriString")
             showCompletionNotification(
                 completionNotificationId = completionNotificationId,
                 trackName = trackName,
@@ -515,37 +527,45 @@ class OnlineMusicDownloadWorker(
                 trackNumber = trackNumber,
                 totalTracks = totalTracks
             )
-            setProgressAsync(
+            setProgress(
                 workDataOf(
                     PROGRESS to 100,
                     "trackName" to trackName,
                     TRACK_NAME to trackName,
                     ARTIST_NAME to artistName,
                     SPEED to "Completado",
-                    DOWNLOADED_MB to (destinationFile.length() / (1024f * 1024f)),
-                    TOTAL_MB to (destinationFile.length() / (1024f * 1024f))
+                    DOWNLOADED_MB to (savedFileBytes / (1024f * 1024f)),
+                    TOTAL_MB to (savedFileBytes / (1024f * 1024f))
                 )
             )
-            delay(500)
 
             Result.success(
                 workDataOf(
-                    "uri" to destinationFile.absolutePath,
+                    "uri" to finalSavedUriString,
                     "trackName" to trackName,
                     "artistName" to artistName
                 )
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "Error durante la descarga online", e)
+        } catch (e: CancellationException) {
             tempFile.delete()
-            showErrorNotification(completionNotificationId, trackName, artistName, e.message ?: "Error desconocido")
-            Result.failure(
-                workDataOf(
-                    "error" to (e.message ?: "Error desconocido"),
-                    "trackName" to trackName,
-                    "artistName" to artistName
-                )
+            notificationManager.cancel(notificationId)
+            throw e
+        } catch (e: Exception) {
+            tempFile.delete()
+            if (isStopped) {
+                notificationManager.cancel(notificationId)
+                return@withContext Result.failure()
+            }
+            Log.e(TAG, "Error durante la descarga online", e)
+            val errMsg = e.message ?: "Error desconocido"
+            showErrorNotification(completionNotificationId, trackName, artistName, errMsg)
+            val failureData = workDataOf(
+                "error" to errMsg,
+                "failed" to true,
+                "trackName" to trackName,
+                "artistName" to artistName
             )
+            if (continueOnError) Result.success(failureData) else Result.failure(failureData)
         }
     }
 

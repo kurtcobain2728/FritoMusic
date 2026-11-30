@@ -10,7 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -117,10 +117,19 @@ fun MoreScreen(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
-            val path = uri.path ?: uri.toString()
-            com.frito.music.downloader.StorageUtils.setCustomDownloadDirectory(context, path)
-            currentDownloadDir = path
-            Toast.makeText(context, "Directorio de descarga actualizado", Toast.LENGTH_SHORT).show()
+            val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, takeFlags) }
+            val resolvedPath = com.frito.music.downloader.StorageUtils.resolveTreeUriToPath(uri)
+            val targetDir = resolvedPath?.let { java.io.File(it) }
+            val writable = targetDir != null && (targetDir.exists() || targetDir.mkdirs()) && targetDir.canWrite()
+            if (resolvedPath != null && writable) {
+                com.frito.music.downloader.StorageUtils.setCustomDownloadDirectory(context, resolvedPath)
+                currentDownloadDir = resolvedPath
+                Toast.makeText(context, "Directorio de descarga actualizado", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "La carpeta seleccionada no permite escritura directa", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -200,7 +209,10 @@ fun MoreScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = appColors.accent)
                 ) {
-                    Text("Seleccionar Carpeta", color = Color.White)
+                    Text(
+                        "Seleccionar Carpeta",
+                        color = com.frito.music.ui.theme.textColorForBackground(appColors.accent)
+                    )
                 }
             },
             dismissButton = {
@@ -530,7 +542,10 @@ fun MoreScreen(
                             onClick = { triggerCheckUpdate() },
                             colors = ButtonDefaults.buttonColors(containerColor = appColors.accent)
                         ) {
-                            Text("Reintentar", color = Color.White)
+                            Text(
+                                "Reintentar",
+                                color = com.frito.music.ui.theme.textColorForBackground(appColors.accent)
+                            )
                         }
                     }
                 }
@@ -578,7 +593,7 @@ fun MoreScreen(
                 }
             }
 
-            items(menuItems) { item ->
+            itemsIndexed(menuItems, key = { index, item -> "${item.title}_$index" }) { _, item ->
                 MenuItemRow(item, appColors)
             }
         }

@@ -44,9 +44,9 @@ fun SongItem.isRealMusicTrack(): Boolean {
     if (musicVideoType == "MUSIC_VIDEO_TYPE_UGC") return false
 
     // 2. Duración típica de canciones: entre 30 segundos y 12 minutos (720s)
-    //    Elimina shorts/memes (<30s) y podcasts, mixes largos o gameplays (>12m)
+    //    Elimina shorts/memes (<30s) y podcasts, mixes largos o gameplays (>12m), conservando duración desconocida (0)
     val dur = duration
-    if (dur != null && (dur < 30 || dur > 720)) return false
+    if (dur != null && dur > 0 && (dur < 30 || dur > 720)) return false
 
     // 3. Debe tener al menos un artista con nombre válido
     if (artists.isEmpty() || artists.all { it.name.trim().isBlank() }) return false
@@ -98,6 +98,9 @@ class StreamViewModel : ViewModel() {
 
     private val _playlistResults = MutableStateFlow<List<PlaylistItem>?>(null)
     val playlistResults: StateFlow<List<PlaylistItem>?> = _playlistResults.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val artistPagesCache = mutableMapOf<String, ArtistPage>()
     private val albumPagesCache = mutableMapOf<String, AlbumPage>()
@@ -203,19 +206,35 @@ class StreamViewModel : ViewModel() {
     private var prefetchJob: Job? = null
 
     init {
-        val initialHistory = StreamHistoryManager.recentSongs.value.filter { it.isRealMusicTrack() }
-        if (initialHistory.isNotEmpty()) {
-            _recentlyPlayed.value = initialHistory
-            _homeShelves.value = listOf(
-                HomeShelf(
-                    id = "recently_played",
-                    title = "Vuelve a escuchar",
-                    items = initialHistory
-                )
-            )
+        viewModelScope.launch {
+            StreamHistoryManager.recentSongs.collect { localRecent ->
+                if (localRecent.isNotEmpty() || _recentlyPlayed.value.isNotEmpty()) {
+                    val remoteOnly = _recentlyPlayed.value.filter { remote ->
+                        localRecent.none { it.id == remote.id }
+                    }
+                    val merged = (localRecent + remoteOnly).distinctBy { it.id }.take(25)
+                    _recentlyPlayed.value = merged
+                    updateRecentlyPlayedShelf(merged)
+                }
+            }
         }
-        // Precarga en background automática en cuanto se abre la app
-        loadHomeContent()
+    }
+
+    private fun updateRecentlyPlayedShelf(items: List<SongItem>) {
+        if (items.isEmpty()) return
+        val currentShelves = _homeShelves.value.toMutableList()
+        val shelfIndex = currentShelves.indexOfFirst { it.id == "recently_played" }
+        val newShelf = HomeShelf(
+            id = "recently_played",
+            title = "Vuelve a escuchar",
+            items = items.take(25)
+        )
+        if (shelfIndex >= 0) {
+            currentShelves[shelfIndex] = newShelf
+        } else {
+            currentShelves.add(0, newShelf)
+        }
+        _homeShelves.value = currentShelves
     }
 
     /**
@@ -234,6 +253,8 @@ class StreamViewModel : ViewModel() {
 
     fun search(query: String) {
         searchJob?.cancel()
+        _searchQuery.value = query
+        _errorMessage.value = null
 
         if (query.length < 2) {
             _searchResults.value = null
@@ -378,34 +399,25 @@ class StreamViewModel : ViewModel() {
     )
 
     fun recordPlayedSong(song: SongItem) {
-        if (song.id.isBlank() || !song.isRealMusicTrack()) return
-        StreamHistoryManager.recordSong(song)
+        if (song.id.isBlank()) return
+        val normalizedSong = if (song.artists.isEmpty() || song.artists.all { it.name.isBlank() }) {
+            song.copy(artists = listOf(Artist(name = "Stream", id = null)))
+        } else {
+            song
+        }
+        StreamHistoryManager.recordSong(normalizedSong)
         val current = _recentlyPlayed.value.toMutableList()
-        current.removeAll { it.id == song.id }
-        current.add(0, song)
+        current.removeAll { it.id == normalizedSong.id }
+        current.add(0, normalizedSong)
         val updated = current.take(25)
         _recentlyPlayed.value = updated
+        updateRecentlyPlayedShelf(updated)
 
-        // Actualizar de inmediato el shelf "recently_played" en homeShelves para reflejo instantáneo en UI
-        val currentShelves = _homeShelves.value.toMutableList()
-        val shelfIndex = currentShelves.indexOfFirst { it.id == "recently_played" }
-        val newShelf = HomeShelf(
-            id = "recently_played",
-            title = "Vuelve a escuchar",
-            items = updated
-        )
-        if (shelfIndex >= 0) {
-            currentShelves[shelfIndex] = newShelf
-        } else {
-            currentShelves.add(0, newShelf)
-        }
-        _homeShelves.value = currentShelves
-
-        if (com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.value && song.id.isNotBlank()) {
+        if (com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.value && normalizedSong.id.isNotBlank()) {
             viewModelScope.launch(Dispatchers.IO) {
                 try {
-                    YouTubeRepository.registerPlayback(song.id)
-                    android.util.Log.d("StreamViewModel", "Reproducción registrada en historial remoto de YouTube para ${song.id}")
+                    YouTubeRepository.registerPlayback(normalizedSong.id)
+                    android.util.Log.d("StreamViewModel", "Reproducción registrada en historial remoto de YouTube para ${normalizedSong.id}")
                 } catch (e: Exception) {
                     android.util.Log.w("StreamViewModel", "Aviso al registrar playback en YouTube: ${e.message}")
                 }
@@ -553,8 +565,10 @@ class StreamViewModel : ViewModel() {
 
     fun clearSearch() {
         searchJob?.cancel()
+        _searchQuery.value = ""
         _searchResults.value = null
         _artistResults.value = null
+        _playlistResults.value = null
         _errorMessage.value = null
     }
 
@@ -586,9 +600,9 @@ class StreamViewModel : ViewModel() {
 
                 val home = homeDeferred.await().getOrNull()
                 val remoteHistorySongs = historyDeferred.await().getOrDefault(emptyList())
+                    .filter { it.isRealMusicTrack() }
                 val localHistorySongs = StreamHistoryManager.recentSongs.value
                 val historySongs = (localHistorySongs + remoteHistorySongs)
-                    .filter { it.isRealMusicTrack() }
                     .distinctBy { it.id }
 
                 val likedSongs = likedDeferred.await().getOrDefault(emptyList())
@@ -1212,6 +1226,7 @@ class StreamViewModel : ViewModel() {
     }
 
     fun loadSubscribedArtists(forceRefresh: Boolean = false) {
+        if (!forceRefresh && SubscriptionsManager.subscribedArtists.value.isNotEmpty()) return
         viewModelScope.launch {
             _isLoadingSubscribed.value = true
             SubscriptionsManager.syncWithYouTube()
@@ -1275,13 +1290,18 @@ class StreamViewModel : ViewModel() {
         _selectedPlaylistSongs.value = null
     }
 
-    fun createYouTubePlaylist(title: String) {
+    fun createYouTubePlaylist(title: String, initialVideoId: String? = null) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 YouTubeRepository.createYouTubePlaylist(title)
             }
             result
-                .onSuccess {
+                .onSuccess { newPlaylistId ->
+                    if (!initialVideoId.isNullOrBlank() && newPlaylistId.isNotBlank()) {
+                        withContext(Dispatchers.IO) {
+                            YouTubeRepository.addToPlaylist(newPlaylistId, initialVideoId)
+                        }
+                    }
                     loadUserPlaylists()
                 }
                 .onFailure { _errorMessage.value = it.message }

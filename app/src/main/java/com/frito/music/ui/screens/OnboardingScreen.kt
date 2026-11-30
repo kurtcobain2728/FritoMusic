@@ -51,7 +51,9 @@ fun OnboardingScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(appColors.background),
+            .background(appColors.background)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         HorizontalPager(
@@ -206,7 +208,7 @@ fun StoragePermissionPage(onNext: () -> Unit) {
     PermissionPageContent(
         icon = Icons.Filled.FolderSpecial,
         title = "Acceso a tu Música",
-        description = "Para reproducir las canciones que tienes guardadas en tu dispositivo y poder guardar las nuevas descargas de FritoM.",
+        description = "Para reproducir las canciones que tienes guardadas en tu dispositivo y poder guardar las nuevas descargas de Frito Music.",
         buttonText = if (permissionGranted) "Permiso Concedido" else "Conceder Permiso",
         isGranted = permissionGranted,
         onRequest = { launcher.launch(permissionString) },
@@ -344,7 +346,7 @@ fun FinalPage(onFinish: () -> Unit) {
                 text = "Comenzar",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
-                color = appColors.textPrimary
+                color = com.frito.music.ui.theme.textColorForBackground(appColors.accent)
             )
         }
     }
@@ -429,7 +431,7 @@ fun PermissionPageContent(
                 text = buttonText,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (isGranted) Color.White else appColors.textPrimary
+                color = if (isGranted) Color.White else com.frito.music.ui.theme.textColorForBackground(appColors.accent)
             )
         }
         

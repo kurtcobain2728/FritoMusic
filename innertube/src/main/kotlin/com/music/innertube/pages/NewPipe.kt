@@ -24,6 +24,7 @@ import java.net.Proxy
 import java.net.ProxySelector
 import java.net.SocketAddress
 import java.net.URI
+import java.util.concurrent.TimeUnit
 
 class NewPipeDownloaderImpl(
     proxy: Proxy?,
@@ -31,6 +32,8 @@ class NewPipeDownloaderImpl(
 ) : Downloader() {
     private val client =
         OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .dns(object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> {
                     val addresses = Dns.SYSTEM.lookup(hostname)
@@ -46,11 +49,12 @@ class NewPipeDownloaderImpl(
                 override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {}
             })
             .proxyAuthenticator { _, response ->
+                if (response.request.header("Proxy-Authorization") != null) return@proxyAuthenticator null
                 YouTube.proxyAuth?.let { auth ->
                     response.request.newBuilder()
                         .header("Proxy-Authorization", auth)
                         .build()
-                } ?: response.request
+                }
             }
             .build()
 
@@ -110,7 +114,7 @@ class NewPipeUtils(
     ): String? =
         try {
             val url =
-                format.url ?: format.signatureCipher?.let { signatureCipher ->
+                format.url ?: (format.signatureCipher ?: format.cipher)?.let { signatureCipher ->
                     val params = parseQueryString(signatureCipher)
                     val obfuscatedSignature =
                         params["s"]
@@ -140,17 +144,22 @@ class NewPipeUtils(
 }
 
 object NewPipeExtractor {
+    @Volatile
     private var newPipeDownloader: NewPipeDownloaderImpl? = null
+    @Volatile
     private var newPipeUtils: NewPipeUtils? = null
+    @Volatile
     private var isInitialized = false
 
+    @Synchronized
     fun init() {
         if (!isInitialized) {
-            newPipeDownloader = NewPipeDownloaderImpl(
+            val downloader = NewPipeDownloaderImpl(
                 proxy = YouTube.proxy,
                 proxyAuth = YouTube.proxyAuth
             )
-            newPipeUtils = NewPipeUtils(newPipeDownloader!!)
+            newPipeDownloader = downloader
+            newPipeUtils = NewPipeUtils(downloader)
             isInitialized = true
         }
     }
@@ -176,7 +185,14 @@ object NewPipeExtractor {
                 NewPipe.getService(0),
                 "https://www.youtube.com/watch?v=$videoId"
             )
-            val streamsList = streamInfo.audioStreams + streamInfo.videoStreams + streamInfo.videoOnlyStreams
+            val audioCandidates = streamInfo.audioStreams
+                .filter { !it.content.isNullOrBlank() }
+                .sortedByDescending { it.averageBitrate }
+            val streamsList = if (audioCandidates.isNotEmpty()) {
+                audioCandidates
+            } else {
+                streamInfo.videoStreams.filter { !it.content.isNullOrBlank() }
+            }
             streamsList.mapNotNull {
                 (it.itagItem?.id ?: return@mapNotNull null) to it.content
             }
@@ -187,8 +203,8 @@ object NewPipeExtractor {
     }
 
     /**
-     * Extrae la URL directa del stream de video (.mp4) para reproducción nativa con ExoPlayer.
-     * Prioriza streams de video compatibles (720p/480p/360p) sin restricciones de iframe web.
+     * Extrae la URL directa del stream de video (.mp4/.webm) para reproducción nativa con ExoPlayer.
+     * Prioriza Full HD 1080p (sin saltar a 4K pesados) y 720p60/720p con decodificación por hardware fluida.
      */
     fun getVideoStreamUrl(videoId: String): String? {
         init()
@@ -200,19 +216,28 @@ object NewPipeExtractor {
             val allCandidates = (streamInfo.videoOnlyStreams + streamInfo.videoStreams)
                 .filter { !it.content.isNullOrBlank() }
 
-            // 1. Priorizar stream 720p HD (balance ideal entre nitidez cristalina y carga instantánea)
-            val stream720p = allCandidates.firstOrNull { it.resolution?.contains("720") == true }
-            if (stream720p != null) {
-                return stream720p.content
+            if (allCandidates.isEmpty()) return null
+
+            // Orden de preferencia: 1080p60/1080p30 MP4 -> VP9 1080p -> 720p60/720p30 -> 480p -> 360p
+            val preferredItags = listOf(299, 137, 303, 248, 298, 136, 302, 247, 22, 135, 244, 18)
+            for (itag in preferredItags) {
+                val matched = allCandidates.firstOrNull { it.itagItem?.id == itag }
+                if (matched != null) {
+                    return matched.content
+                }
             }
 
-            // 2. Si no hay 720p exacto, buscar la resolución más cercana (1080p o 480p)
-            val closestStream = allCandidates.minByOrNull { s ->
-                val resNum = s.resolution?.filter { it.isDigit() }?.toIntOrNull() ?: 360
-                kotlin.math.abs(resNum - 720)
+            fun parseHeight(resolution: String?): Int {
+                val resText = resolution ?: return 0
+                return resText.substringBefore("p", resText).filter { it.isDigit() }.toIntOrNull() ?: 0
             }
-            if (closestStream != null) {
-                return closestStream.content
+
+            val cappedPool = allCandidates.filter { parseHeight(it.resolution) in 1..1080 }
+                .ifEmpty { allCandidates }
+
+            val bestCapped = cappedPool.maxByOrNull { parseHeight(it.resolution) }
+            if (bestCapped != null) {
+                return bestCapped.content
             }
 
             streamInfo.videoStreams.firstOrNull()?.content

@@ -1,5 +1,9 @@
 package com.frito.music.utils
 
+private val YT_IMG_QUALITY_REGEX = Regex("(default|mqdefault|hqdefault|sddefault|maxresdefault)\\.jpg")
+private val YT3_SIZE_SUFFIX_REGEX = Regex("(?:=[^/]*|-s\\d+[^/]*)$")
+private val LH_GOOGLE_URL_REGEX = Regex("https://lh\\d\\.googleusercontent\\.com/.*")
+
 /**
  * Redimensiona y optimiza URLs de imágenes de YouTube Music y Google CDN
  * al tamaño exacto solicitado para evitar descargar y decodificar bitmaps gigantes en listas y grillas.
@@ -22,10 +26,7 @@ fun String.resize(
         } else {
             "hqdefault.jpg"
         }
-        return this.replace(
-            Regex("(default|mqdefault|hqdefault|sddefault|maxresdefault)\\.jpg"),
-            targetQuality
-        )
+        return this.replace(YT_IMG_QUALITY_REGEX, targetQuality)
     }
 
     if (this.contains("googleusercontent.com") && this.contains("=w")) {
@@ -35,12 +36,12 @@ fun String.resize(
     }
 
     if (this.contains("yt3.ggpht.com")) {
-        val baseUrl = this.split("=")[0].split("-s")[0]
+        val baseUrl = this.replace(YT3_SIZE_SUFFIX_REGEX, "")
         val size = if (targetSize >= 1000) 1080 else targetSize
         return "$baseUrl=s$size"
     }
 
-    "https://lh\\d\\.googleusercontent\\.com/.*".toRegex().matchEntire(this)?.let {
+    if (LH_GOOGLE_URL_REGEX.matches(this)) {
         val baseUrl = this.split("=")[0]
         val size = if (targetSize >= 1000) 1080 else if (targetSize <= 240) targetSize else 500
         return "$baseUrl=w$size-h$size-l90-rj"

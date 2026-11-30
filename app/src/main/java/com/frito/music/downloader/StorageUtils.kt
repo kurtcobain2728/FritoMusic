@@ -5,17 +5,62 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import java.io.File
 import java.io.OutputStream
+import java.util.Locale
 
 object StorageUtils {
-    
+
+    private val INVALID_FILENAME_CHARS = Regex("""[\\/:*?"<>|\u0000-\u001F\u007F]""")
+
     /**
-     * Sanitiza el nombre del archivo para que sea válido en todos los sistemas de archivos.
+     * Sanitiza el nombre del archivo para que sea seguro y válido en todos los sistemas de archivos.
+     * Previene path traversal (".", ".."), caracteres de control y nombres excesivamente largos.
      */
     fun sanitizeFilename(name: String): String {
-        return name.replace(Regex("""[\\/:*?"<>|]"""), "_").trim()
+        val cleaned = name
+            .replace(INVALID_FILENAME_CHARS, "_")
+            .trim { it <= ' ' || it == '.' }
+            .take(180)
+            .trimEnd(' ', '.')
+        if (cleaned.isBlank() || cleaned == "." || cleaned == "..") {
+            return ""
+        }
+        return cleaned
+    }
+
+    fun mimeTypeForExtension(extension: String): String {
+        return when (extension.removePrefix(".").lowercase(Locale.US)) {
+            "flac" -> "audio/flac"
+            "m4a", "aac", "mp4" -> "audio/mp4"
+            "opus" -> "audio/opus"
+            "webm" -> "audio/webm"
+            "ogg" -> "audio/ogg"
+            "wav" -> "audio/wav"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            else -> "audio/mpeg"
+        }
+    }
+
+    fun resolveTreeUriToPath(uri: Uri): String? {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
+        val parts = docId.split(":", limit = 2)
+        val volume = parts.getOrNull(0).orEmpty()
+        val relPath = parts.getOrNull(1).orEmpty().trimStart('/')
+        return when {
+            volume.equals("primary", ignoreCase = true) -> {
+                @Suppress("DEPRECATION")
+                val root = Environment.getExternalStorageDirectory().absolutePath
+                if (relPath.isBlank()) root else "$root/$relPath"
+            }
+            volume.isNotBlank() && !volume.equals("home", ignoreCase = true) -> {
+                if (relPath.isBlank()) "/storage/$volume" else "/storage/$volume/$relPath"
+            }
+            else -> null
+        }
     }
 
     /**
@@ -36,22 +81,15 @@ object StorageUtils {
         val safeAlbum = sanitizeFilename(albumName)
         val safeTrack = sanitizeFilename(trackName).ifEmpty { "Pista Desconocida" }
 
-        val cleanExtension = extension.removePrefix(".").lowercase().ifEmpty { "mp3" }
-        val mimeType = when (cleanExtension) {
-            "flac" -> "audio/flac"
-            "m4a", "aac", "mp4" -> "audio/mp4"
-            "opus" -> "audio/opus"
-            "ogg" -> "audio/ogg"
-            "wav" -> "audio/wav"
-            else -> "audio/mpeg"
-        }
+        val cleanExtension = extension.removePrefix(".").lowercase(Locale.US).ifEmpty { "mp3" }
+        val mimeType = mimeTypeForExtension(cleanExtension)
         val fileName = "$safeTrack.$cleanExtension"
 
-        // La estructura será: Music/FritoM/{Artist}/{Album}/
+        // La estructura será: Music/FritoMusic/{Artist}/{Album}/
         val relativePath = if (safeAlbum.isNotEmpty()) {
-            "${Environment.DIRECTORY_MUSIC}/FritoM/$safeArtist/$safeAlbum"
+            "${Environment.DIRECTORY_MUSIC}/FritoMusic/$safeArtist/$safeAlbum"
         } else {
-            "${Environment.DIRECTORY_MUSIC}/FritoM/$safeArtist"
+            "${Environment.DIRECTORY_MUSIC}/FritoMusic/$safeArtist"
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -77,7 +115,7 @@ object StorageUtils {
             @Suppress("DEPRECATION")
             val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
             
-            val fritoDir = File(publicDir, "FritoM")
+            val fritoDir = File(publicDir, "FritoMusic")
             val artistDir = File(fritoDir, safeArtist)
             val targetDir = if (safeAlbum.isNotEmpty()) File(artistDir, safeAlbum) else artistDir
             
@@ -159,7 +197,7 @@ object StorageUtils {
         val cleanExtension = extension.removePrefix(".").lowercase().ifEmpty { "mp3" }
 
         val fileName = if (trackNumber != null && trackNumber > 0) {
-            String.format("%02d - %s.%s", trackNumber, safeTrack, cleanExtension)
+            String.format(Locale.US, "%02d - %s.%s", trackNumber, safeTrack, cleanExtension)
         } else {
             "$safeTrack.$cleanExtension"
         }
@@ -208,17 +246,8 @@ object StorageUtils {
         trackNumber: Int? = null,
         onComplete: ((Uri?) -> Unit)? = null
     ) {
-        val cleanExtension = file.extension.lowercase()
-        val mimeType = when (cleanExtension) {
-            "flac" -> "audio/flac"
-            "m4a", "aac", "mp4" -> "audio/mp4"
-            "opus" -> "audio/opus"
-            "ogg" -> "audio/ogg"
-            "wav" -> "audio/wav"
-            "jpg", "jpeg" -> "image/jpeg"
-            "png" -> "image/png"
-            else -> "audio/mpeg"
-        }
+        val cleanExtension = file.extension.lowercase(Locale.US)
+        val mimeType = mimeTypeForExtension(cleanExtension)
         android.media.MediaScannerConnection.scanFile(
             context,
             arrayOf(file.absolutePath),

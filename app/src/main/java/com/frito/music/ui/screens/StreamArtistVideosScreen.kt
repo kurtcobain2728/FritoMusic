@@ -17,7 +17,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -130,7 +130,7 @@ fun StreamArtistVideosScreen(
         }
 
         FritoPullRefresh(
-            isRefreshing = false,
+            isRefreshing = isLoadingMore && videos.isNotEmpty(),
             onRefresh = { streamViewModel.loadArtistVideosPage(artistName, isInitial = true) },
             modifier = Modifier.fillMaxSize()
         ) {
@@ -167,11 +167,12 @@ fun StreamArtistVideosScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(videos, key = { "artist_full_video_${it.id}" }) { videoSong ->
+                    itemsIndexed(videos, key = { index, videoSong -> "artist_full_video_${videoSong.id}_$index" }) { _, videoSong ->
                         StreamVideoCard(
                             title = videoSong.title,
                             subtitle = videoSong.artists.joinToString(", ") { it.name }.ifEmpty { artistName },
                             imageUrl = videoSong.thumbnail,
+                            modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 streamViewModel.playArtistSong(
                                     song = videoSong,

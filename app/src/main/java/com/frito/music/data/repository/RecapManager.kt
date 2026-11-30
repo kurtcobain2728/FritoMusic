@@ -2,10 +2,13 @@ package com.frito.music.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.music.innertube.models.SongItem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -52,14 +55,19 @@ data class RecapSummary(
 object RecapManager {
     private const val PREFS_NAME = "frito_music_recap"
     private const val KEY_PLAY_HISTORY = "playback_events"
-    private const val MAX_SAVED_EVENTS = 200
+    private const val MAX_SAVED_EVENTS = 2000
 
+    @Volatile
     private var prefs: SharedPreferences? = null
+    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val lock = Any()
 
     private val _events = MutableStateFlow<List<PlayRecord>>(emptyList())
     val events: StateFlow<List<PlayRecord>> = _events.asStateFlow()
 
+    @Synchronized
     fun init(context: Context) {
+        if (prefs != null) return
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         loadEvents()
     }
@@ -85,28 +93,33 @@ object RecapManager {
                     )
                 )
             }
-            _events.value = list
+            synchronized(lock) {
+                _events.value = list
+            }
         } catch (e: Exception) {
             e.printStackTrace()
         }
     }
 
-    private fun saveEvents() {
-        try {
-            val arr = JSONArray()
-            _events.value.take(MAX_SAVED_EVENTS).forEach { rec ->
-                val obj = JSONObject()
-                obj.put("title", rec.title)
-                obj.put("artist", rec.artist)
-                obj.put("album", rec.album)
-                obj.put("albumUri", rec.albumUri.orEmpty())
-                obj.put("durationMs", rec.durationMs)
-                obj.put("timestamp", rec.timestamp)
-                arr.put(obj)
+    private fun saveEvents(snapshot: List<PlayRecord>) {
+        val sp = prefs ?: return
+        saveScope.launch {
+            try {
+                val arr = JSONArray()
+                snapshot.take(MAX_SAVED_EVENTS).forEach { rec ->
+                    val obj = JSONObject()
+                    obj.put("title", rec.title)
+                    obj.put("artist", rec.artist)
+                    obj.put("album", rec.album)
+                    obj.put("albumUri", rec.albumUri.orEmpty())
+                    obj.put("durationMs", rec.durationMs)
+                    obj.put("timestamp", rec.timestamp)
+                    arr.put(obj)
+                }
+                sp.edit().putString(KEY_PLAY_HISTORY, arr.toString()).apply()
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
-            prefs?.edit()?.putString(KEY_PLAY_HISTORY, arr.toString())?.apply()
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
     }
 
@@ -126,14 +139,18 @@ object RecapManager {
             durationMs = if (durationMs > 0) durationMs else 180000L,
             timestamp = System.currentTimeMillis()
         )
-        val current = _events.value.toMutableList()
-        current.add(0, record)
-        if (current.size > MAX_SAVED_EVENTS) {
-            _events.value = current.take(MAX_SAVED_EVENTS)
-        } else {
-            _events.value = current
+        val snapshot = synchronized(lock) {
+            val current = _events.value.toMutableList()
+            current.add(0, record)
+            val next = if (current.size > MAX_SAVED_EVENTS) {
+                current.take(MAX_SAVED_EVENTS)
+            } else {
+                current.toList()
+            }
+            _events.value = next
+            next
         }
-        saveEvents()
+        saveEvents(snapshot)
     }
 
     fun getSummary(period: RecapPeriod): RecapSummary {
@@ -144,27 +161,9 @@ object RecapManager {
             RecapPeriod.ALL_TIME -> 0L
         }
 
-        var relevant = _events.value.filter { it.timestamp >= cutoff }
+        val relevant = _events.value.filter { it.timestamp >= cutoff }
 
-        // Si la lista guardada aún es pequeña, sembrar con las canciones de StreamHistoryManager
-        if (relevant.isEmpty()) {
-            val fallbackSongs = StreamHistoryManager.recentSongs.value
-            if (fallbackSongs.isNotEmpty()) {
-                val seeded = fallbackSongs.mapIndexed { idx, song ->
-                    PlayRecord(
-                        title = song.title,
-                        artist = song.artists.firstOrNull()?.name ?: "Desconocido",
-                        album = song.album?.name.orEmpty(),
-                        albumUri = song.thumbnail,
-                        durationMs = (song.duration ?: 180).toLong() * 1000L,
-                        timestamp = now - (idx * 3600000L)
-                    )
-                }
-                relevant = seeded
-            }
-        }
-
-        val totalMinutes = (relevant.sumOf { it.durationMs } / 60000L).coerceAtLeast(if (relevant.isNotEmpty()) 12L else 0L)
+        val totalMinutes = relevant.sumOf { it.durationMs } / 60000L
         val totalPlays = relevant.size
 
         // Top Canciones

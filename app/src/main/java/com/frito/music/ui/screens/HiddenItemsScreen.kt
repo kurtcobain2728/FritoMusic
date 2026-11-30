@@ -164,7 +164,7 @@ fun HiddenItemsScreen(
                     label = { Text("Todos (${hiddenItems.size})") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = appColors.accent,
-                        selectedLabelColor = Color.White,
+                        selectedLabelColor = com.frito.music.ui.theme.textColorForBackground(appColors.accent),
                         containerColor = appColors.surface,
                         labelColor = appColors.textSecondary
                     )
@@ -175,7 +175,7 @@ fun HiddenItemsScreen(
                     label = { Text("Carpetas ($folderCount)") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = appColors.accent,
-                        selectedLabelColor = Color.White,
+                        selectedLabelColor = com.frito.music.ui.theme.textColorForBackground(appColors.accent),
                         containerColor = appColors.surface,
                         labelColor = appColors.textSecondary
                     )
@@ -186,7 +186,7 @@ fun HiddenItemsScreen(
                     label = { Text("Canciones ($audioCount)") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = appColors.accent,
-                        selectedLabelColor = Color.White,
+                        selectedLabelColor = com.frito.music.ui.theme.textColorForBackground(appColors.accent),
                         containerColor = appColors.surface,
                         labelColor = appColors.textSecondary
                     )

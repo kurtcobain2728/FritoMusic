@@ -1,7 +1,9 @@
 package com.frito.music.utils.potoken
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -10,6 +12,7 @@ class PoTokenGenerator {
     private val webViewSupported by lazy {
         runCatching { android.webkit.CookieManager.getInstance() }.isSuccess
     }
+    @Volatile
     private var webViewBadImpl = false
 
     private val webPoTokenGenLock = Mutex()
@@ -18,10 +21,14 @@ class PoTokenGenerator {
     private var webPoTokenGenerator: PoTokenWebView? = null
 
     suspend fun getWebClientPoToken(videoId: String, sessionId: String): PoTokenResult? {
-        if (!webViewSupported || webViewBadImpl) return null
+        // Desactivado hasta integrar un runtime BotGuard/WebPoMinter completo en assets/po_token.html
+        // (evita levantar WebViews innecesarios que siempre fallan en silencio).
+        if (!ENABLED || !webViewSupported || webViewBadImpl) return null
 
         return try {
             getWebClientPoToken(videoId, sessionId, forceRecreate = false)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             when (e) {
                 is BadWebViewException -> {
@@ -49,22 +56,20 @@ class PoTokenGenerator {
                         webPoTokenSessionId != sessionId
 
                 if (shouldRecreate) {
-                    withContext(Dispatchers.Main) {
+                    withContext(NonCancellable + Dispatchers.Main) {
                         webPoTokenGenerator?.close()
                         webPoTokenGenerator = null
                     }
 
                     val newGenerator: PoTokenWebView
                     val newStreamingPot: String
+                    newGenerator = PoTokenWebView.getNewPoTokenGenerator(context)
                     try {
-                        newGenerator = PoTokenWebView.getNewPoTokenGenerator(context)
-                        try {
-                            newStreamingPot = newGenerator.generatePoToken(sessionId)
-                        } catch (e: Exception) {
-                            withContext(Dispatchers.Main) { runCatching { newGenerator.close() } }
-                            throw e
+                        newStreamingPot = newGenerator.generatePoToken(sessionId)
+                    } catch (e: Throwable) {
+                        withContext(NonCancellable + Dispatchers.Main) {
+                            runCatching { newGenerator.close() }
                         }
-                    } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     }
 
@@ -78,6 +83,8 @@ class PoTokenGenerator {
 
         val playerPot = try {
             poTokenGenerator.generatePoToken(videoId)
+        } catch (e: CancellationException) {
+            throw e
         } catch (throwable: Throwable) {
             if (hasBeenRecreated) {
                 throw throwable
@@ -90,6 +97,9 @@ class PoTokenGenerator {
     }
 
     companion object {
+        const val ENABLED = false
+
+        @Volatile
         private var appContext: Context? = null
 
         fun init(context: Context) {

@@ -62,7 +62,7 @@ fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         uri?.let {
-            themeViewModel.setBackgroundImage(it.toString())
+            themeViewModel.persistBackgroundImage(it)
         }
     }
 
@@ -214,7 +214,7 @@ fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
                             )
                         }
                         Text(
-                            text = if (backgroundBlur == 0f) "Sin blur" else "${backgroundBlur.roundToInt()}px",
+                            text = if (backgroundBlur == 0f) "Sin blur" else "${backgroundBlur.roundToInt()} dp",
                             color = appColors.textSecondary,
                             fontSize = 13.sp
                         )
@@ -222,7 +222,8 @@ fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Slider(
                         value = backgroundBlur,
-                        onValueChange = { themeViewModel.setBackgroundBlur(it) },
+                        onValueChange = { themeViewModel.updateBackgroundBlurPreview(it) },
+                        onValueChangeFinished = { themeViewModel.setBackgroundBlur(backgroundBlur) },
                         valueRange = 0f..40f,
                         steps = 39,
                         colors = SliderDefaults.colors(
@@ -669,7 +670,11 @@ fun ColorWheelPickerModal(
                 colors = ButtonDefaults.buttonColors(containerColor = selectedColor),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Text("Guardar Color", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(
+                    "Guardar Color",
+                    color = com.frito.music.ui.theme.textColorForBackground(selectedColor),
+                    fontWeight = FontWeight.Bold
+                )
             }
         },
         dismissButton = {

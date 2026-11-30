@@ -42,9 +42,10 @@ fun PlaylistDetailScreen(
     // Reactivo: se actualiza solo cuando el escaneo o un rescan (descarga nueva) termina
     val allAudios by homeViewModel.allAudios.collectAsState()
     val favorites by playerViewModel.favorites.collectAsState()
-    // Cachear el filtrado para evitar recalcular en cada recomposición
-    val playlistSongs = remember(allAudios, playlist.audioPaths) {
-        allAudios.filter { playlist.audioPaths.contains(it.path) }
+    // Cachear el filtrado preservando exactamente el orden de playlist.audioPaths
+    val songsByPath = remember(allAudios) { allAudios.associateBy { it.path } }
+    val playlistSongs = remember(songsByPath, playlist.audioPaths) {
+        playlist.audioPaths.mapNotNull { songsByPath[it] }
     }
     val appColors = LocalAppColors.current
 
@@ -164,15 +165,20 @@ fun PlaylistDetailScreen(
                 contentPadding = PaddingValues(start = 16.dp, top = 0.dp, end = 16.dp, bottom = 100.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(
+                itemsIndexed(
                     items = playlistSongs,
-                    key = { it.path }
-                ) { song ->
-                    val index = playlistSongs.indexOf(song)
+                    key = { index, song -> "${song.path}_$index" }
+                ) { index, song ->
                     val isFavorite = favorites.contains(song.path)
-                    AudioFileRowUI(song = song, isFavorite = isFavorite, appColors = appColors, onClick = {
-                        playerViewModel.playAudios(playlistSongs, index)
-                    })
+                    AudioFileRowUI(
+                        song = song,
+                        isFavorite = isFavorite,
+                        appColors = appColors,
+                        onToggleFavorite = { playerViewModel.toggleFavorite(song.path) },
+                        onClick = {
+                            playerViewModel.playAudios(playlistSongs, index)
+                        }
+                    )
                 }
             }
         }

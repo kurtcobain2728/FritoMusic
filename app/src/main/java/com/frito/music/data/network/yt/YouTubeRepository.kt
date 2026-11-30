@@ -24,10 +24,8 @@ import com.music.innertube.models.YouTubeClient.Companion.IOS_MUSIC
 import com.music.innertube.models.YouTubeClient.Companion.IPADOS
 import com.music.innertube.models.YouTubeClient.Companion.MOBILE
 import com.music.innertube.models.YouTubeClient.Companion.TVHTML5
-import com.music.innertube.models.YouTubeClient.Companion.TVHTML5_SIMPLY_EMBEDDED_PLAYER
 import com.music.innertube.models.YouTubeClient.Companion.VISIONOS
 import com.music.innertube.models.YouTubeClient.Companion.WEB
-import com.music.innertube.models.YouTubeClient.Companion.WEB_CREATOR
 import com.music.innertube.models.YouTubeClient.Companion.WEB_REMIX
 import com.music.innertube.models.response.PlayerResponse
 import com.music.innertube.pages.AlbumPage
@@ -35,20 +33,26 @@ import com.music.innertube.pages.ArtistPage
 import com.music.innertube.pages.ExplorePage
 import com.music.innertube.pages.HomePage
 import com.music.innertube.pages.PlaylistPage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import java.util.concurrent.ConcurrentHashMap
 
 object YouTubeRepository {
 
     private val poTokenGenerator = PoTokenGenerator()
+    private val CODECS_REGEX = Regex("""codecs="([^"]+)"""")
 
-    private data class CachedUrl(val url: String, val timestamp: Long)
+    private data class CachedUrl(val url: String, val expiresAtMs: Long)
     private val streamUrlCache = ConcurrentHashMap<String, CachedUrl>()
     private const val STREAM_URL_TTL_MS = 4 * 60 * 60 * 1000L
+    private const val STS_TTL_MS = 6 * 60 * 60 * 1000L
+    private const val MAX_CACHE_ENTRIES = 250
 
     data class ResolvedFormatDetails(
         val videoId: String,
@@ -60,24 +64,48 @@ object YouTubeRepository {
         val mimeType: String
     )
     private val lastResolvedFormatDetails = ConcurrentHashMap<String, ResolvedFormatDetails>()
+    private val lastResolvedUrls = ConcurrentHashMap<String, String>()
 
     fun getResolvedFormatDetails(videoId: String): ResolvedFormatDetails? {
         return lastResolvedFormatDetails[videoId]
     }
 
+    fun getLastResolvedUrl(videoId: String): String? {
+        return lastResolvedUrls[videoId]
+    }
+
+    private fun <V> putBounded(map: ConcurrentHashMap<String, V>, key: String, value: V) {
+        if (map.size >= MAX_CACHE_ENTRIES && !map.containsKey(key)) {
+            val iterator = map.keys.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < 32) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+        map[key] = value
+    }
+
     /**
      * signatureTimestamp global de la sesión (viene del player JS de YouTube y
-     * cambia con poca frecuencia). Los clientes con useSignatureTimestamp lo
-     * requieren en /player o devuelven 403.
+     * cambia con poca frecuencia). Se renueva cada 6 horas.
      */
     @Volatile
     private var signatureTimestampCache: Int? = null
+    @Volatile
+    private var signatureTimestampAtMs: Long = 0L
 
     private fun getSignatureTimestamp(videoId: String): Int? {
-        signatureTimestampCache?.let { return it }
+        val now = System.currentTimeMillis()
+        val cached = signatureTimestampCache
+        if (cached != null && now - signatureTimestampAtMs < STS_TTL_MS) {
+            return cached
+        }
         return try {
             NewPipeExtractor.getSignatureTimestamp(videoId).getOrNull()?.also {
                 signatureTimestampCache = it
+                signatureTimestampAtMs = now
             }
         } catch (e: Exception) {
             null
@@ -93,11 +121,11 @@ object YouTubeRepository {
     private fun getCachedStreamUrl(videoId: String): String? {
         val key = "${videoId}_${getStreamQualityKey()}"
         val entry = streamUrlCache[key] ?: streamUrlCache[videoId] ?: return null
-        return if (System.currentTimeMillis() - entry.timestamp < STREAM_URL_TTL_MS) entry.url
-        else { 
+        return if (System.currentTimeMillis() < entry.expiresAtMs) entry.url
+        else {
             streamUrlCache.remove(key)
             streamUrlCache.remove(videoId)
-            null 
+            null
         }
     }
 
@@ -110,42 +138,40 @@ object YouTubeRepository {
         val key = "${videoId}_${getStreamQualityKey()}"
         streamUrlCache.remove(key)
         streamUrlCache.remove(videoId)
+        lastResolvedUrls.remove(videoId)
     }
 
     fun clearStreamUrlCache() {
         streamUrlCache.clear()
         videoStreamUrlCache.clear()
+        lastResolvedUrls.clear()
         android.util.Log.i("YouTubeRepository", "Caché de URLs de streaming limpiada por cambio de calidad")
     }
 
     /**
      * Comprueba que una URL de stream es realmente reproducible desde este
-     * dispositivo. Usa el PERFIL REAL del cliente que emitió la URL
-     * (User-Agent + Origin + Referer) y sondas Range (1, o 3 en TV/Web) —
-     * exactamente como lo hará el reproductor. Detecta los 403 de
-     * bot-detection ANTES de entregar la URL a ExoPlayer.
+     * dispositivo usando PlaybackHttpClient (mismo pool HTTP/2, proxy e ipVersion).
      */
     suspend fun isStreamUrlPlayable(url: String): Boolean = withContext(Dispatchers.IO) {
-        val host = runCatching { java.net.URL(url).host }.getOrNull().orEmpty()
+        val host = url.toHttpUrlOrNull()?.host.orEmpty()
         val isYouTubeHost = StreamClientUtils.isYouTubeMediaHost(host)
         val profile = StreamClientUtils.resolveRequestProfile(url)
         try {
-            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-            conn.requestMethod = "GET"
-            conn.setRequestProperty("Range", "bytes=0-0")
-            if (isYouTubeHost) {
-                profile.headers.forEach { (key, value) -> conn.setRequestProperty(key, value) }
+            val request = Request.Builder()
+                .url(url)
+                .get()
+                .header("Range", "bytes=0-0")
+                .build()
+            PlaybackHttpClient.probeClient.newCall(request).execute().use { response ->
+                val code = response.code
+                android.util.Log.d(
+                    "YouTubeRepository",
+                    "  validación rápida host=$host client=${if (isYouTubeHost) profile.requestedClientName else "n/a"} range=bytes=0-0 -> HTTP $code"
+                )
+                code in 200..299
             }
-            conn.connectTimeout = 4_000
-            conn.readTimeout = 4_000
-            val code = conn.responseCode
-            runCatching { conn.inputStream?.close() }
-            conn.disconnect()
-            android.util.Log.d(
-                "YouTubeRepository",
-                "  validación rápida host=$host client=${if (isYouTubeHost) profile.requestedClientName else "n/a"} range=bytes=0-0 -> HTTP $code"
-            )
-            code in 200..399 || code == 416
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             android.util.Log.d("YouTubeRepository", "  validación excepción: ${e.javaClass.simpleName}: ${e.message}")
             false
@@ -160,28 +186,26 @@ object YouTubeRepository {
 
     /**
      * Pool de clientes ordenado dinámicamente según el códec preferido del usuario.
-     * Si el usuario eligió OPUS, los clientes nativos WebM/Opus encabezan la lista
-     * evitando round-trips inútiles con clientes iOS (que solo admiten AAC).
      */
     private fun getClientsForCodec(preferredCodec: com.frito.music.data.preferences.AudioCodecPreference): List<YouTubeClient> {
         return when (preferredCodec) {
             com.frito.music.data.preferences.AudioCodecPreference.OPUS -> listOf(
                 ANDROID_TESTSUITE, ANDROID_MUSIC, MOBILE, ANDROID_VR_NO_AUTH,
                 ANDROID_VR_1_61_48, ANDROID_VR_1_43_32, ANDROID_CREATOR, ANDROID_UNPLUGGED,
-                WEB, WEB_REMIX, TVHTML5, TVHTML5_SIMPLY_EMBEDDED_PLAYER,
+                WEB, WEB_REMIX, TVHTML5,
                 IOS, IOS_MUSIC, IPADOS, VISIONOS
             )
             com.frito.music.data.preferences.AudioCodecPreference.AAC -> listOf(
                 IOS, IOS_MUSIC, IPADOS, VISIONOS,
                 ANDROID_TESTSUITE, MOBILE, ANDROID_MUSIC, ANDROID_VR_NO_AUTH,
                 ANDROID_VR_1_61_48, ANDROID_VR_1_43_32, ANDROID_CREATOR, ANDROID_UNPLUGGED,
-                WEB, WEB_REMIX, TVHTML5, TVHTML5_SIMPLY_EMBEDDED_PLAYER
+                WEB, WEB_REMIX, TVHTML5
             )
             com.frito.music.data.preferences.AudioCodecPreference.AUTO -> listOf(
                 ANDROID_TESTSUITE, IOS, IOS_MUSIC, MOBILE, ANDROID_MUSIC,
                 IPADOS, VISIONOS, ANDROID_VR_NO_AUTH, ANDROID_VR_1_61_48,
                 ANDROID_VR_1_43_32, ANDROID_CREATOR, ANDROID_UNPLUGGED,
-                WEB, WEB_REMIX, TVHTML5, TVHTML5_SIMPLY_EMBEDDED_PLAYER
+                WEB, WEB_REMIX, TVHTML5
             )
         }
     }
@@ -222,8 +246,11 @@ object YouTubeRepository {
         if (httpStatusCode != 403) return
         val normalized = StreamClientUtils.normalizeClientKey(clientKey)
         if (normalized.isEmpty()) return
-        failedStreamClientsUntil["$videoId:$normalized"] =
+        putBounded(
+            failedStreamClientsUntil,
+            "$videoId:$normalized",
             System.currentTimeMillis() + FAILED_CLIENT_BACKOFF_MS
+        )
     }
 
     private fun isClientTemporarilyBlocked(videoId: String, client: YouTubeClient): Boolean {
@@ -304,7 +331,7 @@ object YouTubeRepository {
     }
 
     private fun extractCodec(mimeType: String): String? =
-        Regex("""codecs="([^"]+)"""")
+        CODECS_REGEX
             .find(mimeType)
             ?.groupValues
             ?.getOrNull(1)
@@ -526,12 +553,11 @@ object YouTubeRepository {
      */
     private fun isLikedSongsEntry(item: PlaylistItem): Boolean {
         val cleanId = item.id.removePrefix("VL")
-        // Las playlists creadas o migradas por el usuario empiezan siempre por "PL".
-        // NUNCA son la lista de Me Gusta autogenerada del sistema.
-        if (cleanId.startsWith("PL")) {
+        // Las playlists del usuario (PL...) y playlists editoriales/mix (RDCLAK5uy...) NUNCA son Me Gusta
+        if (cleanId.startsWith("PL") || cleanId.startsWith("RDCLAK5uy")) {
             return false
         }
-        val byId = item.id.startsWith("RDCLAK5uy") || item.id == "FEmusic_liked_songs" || item.id == "LM" || item.id == "LL"
+        val byId = item.id == "FEmusic_liked_songs" || cleanId == "LM" || cleanId == "LL"
         val byTitle = item.title.contains("gustó", ignoreCase = true) ||
             item.title.contains("liked", ignoreCase = true) ||
             item.title.contains("likes", ignoreCase = true)
@@ -583,7 +609,7 @@ object YouTubeRepository {
             }
         }
         val localMigrated = com.frito.music.data.repository.MigratedPlaylistsManager.getAll()
-        (localMigrated + remote).distinctBy { it.id }
+        (localMigrated + remote).distinctBy { it.id.removePrefix("VL") }
     }
 
     /**
@@ -595,7 +621,9 @@ object YouTubeRepository {
      *  · Valida CADA URL con su perfil real (UA/Origin/Referer) antes de
      *    entregarla al reproductor — así nunca llega una URL muerta.
      */
-    private suspend fun resolveRemote(videoId: String): String? {
+    private data class ResolvedRemoteResult(val url: String, val expiresAtMs: Long)
+
+    private suspend fun resolveRemote(videoId: String): ResolvedRemoteResult? {
         val isLoggedIn = !YouTube.cookie.isNullOrBlank()
         val preferredCodec = appContext?.let { com.frito.music.data.preferences.StreamQualityPreferences.getCodecPreference(it) }
             ?: com.frito.music.data.preferences.AudioCodecPreference.AUTO
@@ -647,7 +675,8 @@ object YouTubeRepository {
                 )
                 continue
             }
-            if (response.streamingData?.expiresInSeconds == null) {
+            val expiresInSeconds = response.streamingData?.expiresInSeconds
+            if (expiresInSeconds == null) {
                 android.util.Log.d("YouTubeRepository", "  ${client.clientName}: sin streamingData")
                 continue
             }
@@ -691,20 +720,26 @@ object YouTubeRepository {
                     else -> rawCodec.ifBlank { "AUDIO" }
                 }
                 val container = if (format.mimeType.contains("webm", ignoreCase = true)) "WebM" else "M4A"
-                lastResolvedFormatDetails[videoId] = ResolvedFormatDetails(
-                    videoId = videoId,
-                    codec = cleanCodec,
-                    container = container,
-                    bitrate = format.bitrate,
-                    sampleRate = format.audioSampleRate ?: 44100,
-                    itag = format.itag,
-                    mimeType = format.mimeType
+                putBounded(
+                    lastResolvedFormatDetails,
+                    videoId,
+                    ResolvedFormatDetails(
+                        videoId = videoId,
+                        codec = cleanCodec,
+                        container = container,
+                        bitrate = format.bitrate,
+                        sampleRate = format.audioSampleRate ?: 44100,
+                        itag = format.itag,
+                        mimeType = format.mimeType
+                    )
                 )
+                putBounded(lastResolvedUrls, videoId, candidateUrl)
+                val ttlMs = (expiresInSeconds.toLong() * 1000L - 120_000L).coerceIn(60_000L, STREAM_URL_TTL_MS)
                 android.util.Log.i(
                     "YouTubeRepository",
                     "resolved videoId=$videoId client=${client.clientName}@${client.clientVersion} itag=${format.itag} codec=$cleanCodec bitrate=${format.bitrate}"
                 )
-                return candidateUrl
+                return ResolvedRemoteResult(candidateUrl, System.currentTimeMillis() + ttlMs)
             }
         }
         android.util.Log.w("YouTubeRepository", "resolveRemote SIN ÉXITO videoId=$videoId (${streamClients.size} clientes probados)")
@@ -715,29 +750,30 @@ object YouTubeRepository {
         runCatching {
             getCachedStreamUrl(videoId)?.let { return@runCatching it }
 
-            var url = resolveRemote(videoId)
+            var resolved = resolveRemote(videoId)
 
             // Mitigación anti bot-detection: si todo falló como invitado,
             // rotar la sesión guest (identidad nueva) y reintentar una vez.
-            if (url == null && YouTube.cookie == null) {
+            if (resolved == null && YouTube.cookie == null) {
                 runCatching { YouTube.refreshVisitorData() }
                     .onSuccess {
                         android.util.Log.i("YouTubeRepository", "Sesión guest rotada; reintentando $videoId")
                     }
-                url = resolveRemote(videoId)
+                resolved = resolveRemote(videoId)
             }
 
-            if (url != null) {
+            if (resolved != null) {
                 val cacheKey = "${videoId}_${getStreamQualityKey()}"
-                streamUrlCache[cacheKey] = CachedUrl(url, System.currentTimeMillis())
-                return@runCatching url
+                putBounded(streamUrlCache, cacheKey, CachedUrl(resolved.url, resolved.expiresAtMs))
+                return@runCatching resolved.url
             }
 
             // Fallback final NewPipe directo
             val newPipeUrl = NewPipeExtractor.newPipePlayer(videoId).firstOrNull()?.second
             if (!newPipeUrl.isNullOrEmpty() && isStreamUrlPlayable(newPipeUrl)) {
                 val cacheKey = "${videoId}_${getStreamQualityKey()}"
-                streamUrlCache[cacheKey] = CachedUrl(newPipeUrl, System.currentTimeMillis())
+                putBounded(lastResolvedUrls, videoId, newPipeUrl)
+                putBounded(streamUrlCache, cacheKey, CachedUrl(newPipeUrl, System.currentTimeMillis() + STREAM_URL_TTL_MS))
                 return@runCatching newPipeUrl
             }
 
@@ -747,19 +783,18 @@ object YouTubeRepository {
 
     /**
      * Reintento para cuando una URL ya resuelta falla al reproducir (403).
-     * Prueba PRIMERO NewPipe (otra vía de extracción: otro cliente, otros
-     * headers), y si no, la resolución normal con clientes. Sin caché previa.
+     * Prueba PRIMERO NewPipe (otra vía de extracción) y valida la URL ANTES de cachearla.
      */
     suspend fun getStreamUrlNewPipeFirst(videoId: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val cacheKey = "${videoId}_${getStreamQualityKey()}"
-            streamUrlCache.remove(cacheKey)
-            streamUrlCache.remove(videoId)
+            invalidateStreamUrl(videoId)
 
             val newPipeUrls = NewPipeExtractor.newPipePlayer(videoId)
             val newPipeUrl = newPipeUrls.firstOrNull()?.second
-            if (!newPipeUrl.isNullOrEmpty()) {
-                streamUrlCache[cacheKey] = CachedUrl(newPipeUrl, System.currentTimeMillis())
+            if (!newPipeUrl.isNullOrEmpty() && isStreamUrlPlayable(newPipeUrl)) {
+                val cacheKey = "${videoId}_${getStreamQualityKey()}"
+                putBounded(lastResolvedUrls, videoId, newPipeUrl)
+                putBounded(streamUrlCache, cacheKey, CachedUrl(newPipeUrl, System.currentTimeMillis() + STREAM_URL_TTL_MS))
                 return@runCatching newPipeUrl
             }
 
@@ -772,7 +807,7 @@ object YouTubeRepository {
 
     fun registerVideoType(videoId: String, musicVideoType: String?) {
         if (!musicVideoType.isNullOrBlank()) {
-            videoTypeCache[videoId] = musicVideoType
+            putBounded(videoTypeCache, videoId, musicVideoType)
         }
     }
 
@@ -793,14 +828,14 @@ object YouTubeRepository {
 
         val type = response?.videoDetails?.musicVideoType
         if (!type.isNullOrBlank()) {
-            videoTypeCache[videoId] = type
+            putBounded(videoTypeCache, videoId, type)
             return@withContext type != WatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.MUSIC_VIDEO_TYPE_ATV
         }
 
         val author = response?.videoDetails?.author.orEmpty()
         val title = response?.videoDetails?.title.orEmpty()
         if (author.endsWith("- Topic", ignoreCase = true) || title.contains("- Topic", ignoreCase = true)) {
-            videoTypeCache[videoId] = WatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.MUSIC_VIDEO_TYPE_ATV
+            putBounded(videoTypeCache, videoId, WatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.MUSIC_VIDEO_TYPE_ATV)
             return@withContext false
         }
 
@@ -813,7 +848,10 @@ object YouTubeRepository {
 
     suspend fun hasVideoTrack(videoId: String): Boolean = withContext(Dispatchers.IO) {
         runCatching {
-            if (videoStreamUrlCache.containsKey(videoId)) return@withContext true
+            videoStreamUrlCache[videoId]?.let { cached ->
+                if (System.currentTimeMillis() < cached.expiresAtMs) return@withContext true
+                videoStreamUrlCache.remove(videoId)
+            }
             val res = getVideoStreamUrl(videoId)
             res.isSuccess && !res.getOrNull().isNullOrBlank()
         }.getOrDefault(false)
@@ -821,34 +859,30 @@ object YouTubeRepository {
 
     /**
      * Resuelve la URL directa del stream de video (.mp4) para el reproductor nativo.
-     * Elimina el uso de WebView/iframe evitando el Error 152 / Error 150 de YouTube.
-     * Valida la conectividad real HTTP 200/206 antes de entregar o cachear la URL.
      */
     suspend fun getVideoStreamUrl(videoId: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             videoStreamUrlCache[videoId]?.let { cached ->
-                if (System.currentTimeMillis() - cached.timestamp < STREAM_URL_TTL_MS) {
+                if (System.currentTimeMillis() < cached.expiresAtMs) {
                     return@runCatching cached.url
                 } else {
                     videoStreamUrlCache.remove(videoId)
                 }
             }
 
-            // 1. Extraer directo vía NewPipeExtractor (especializado en video MP4/muxed, rápido y sin bot-checks)
+            // 1. Extraer directo vía NewPipeExtractor
             val directVideoUrl = NewPipeExtractor.getVideoStreamUrl(videoId)
-            if (!directVideoUrl.isNullOrBlank()) {
-                if (isStreamUrlPlayable(directVideoUrl)) {
-                    android.util.Log.i("YouTubeRepository", "Stream de video obtenido y validado vía NewPipeExtractor: $directVideoUrl")
-                    videoStreamUrlCache[videoId] = CachedUrl(directVideoUrl, System.currentTimeMillis())
-                    return@runCatching directVideoUrl
-                }
+            if (!directVideoUrl.isNullOrBlank() && isStreamUrlPlayable(directVideoUrl)) {
+                val host = directVideoUrl.toHttpUrlOrNull()?.host.orEmpty()
+                android.util.Log.i("YouTubeRepository", "Stream de video validado vía NewPipeExtractor host=$host")
+                putBounded(videoStreamUrlCache, videoId, CachedUrl(directVideoUrl, System.currentTimeMillis() + STREAM_URL_TTL_MS))
+                return@runCatching directVideoUrl
             }
 
             // 2. Fallback a clientes YouTube con soporte MP4
             val clientsToTry = listOf(
                 ANDROID_TESTSUITE,
                 PREFERRED_STREAM_CLIENT, // IOS
-                TVHTML5_SIMPLY_EMBEDDED_PLAYER,
                 WEB,
                 WEB_REMIX,
                 ANDROID_VR_NO_AUTH
@@ -869,9 +903,20 @@ object YouTubeRepository {
                 response.videoDetails?.musicVideoType?.let { registerVideoType(videoId, it) }
 
                 val formats = response.streamingData?.adaptiveFormats.orEmpty() + response.streamingData?.formats.orEmpty()
-                val videoFormat = formats
-                    .filter { (it.mimeType.startsWith("video/mp4") || it.mimeType.startsWith("video/webm")) && (it.width ?: 0) > 0 }
-                    .minByOrNull { kotlin.math.abs((it.height ?: 720) - 720) }
+                val allVideoFormats = formats.filter {
+                    (it.mimeType.startsWith("video/mp4") || it.mimeType.startsWith("video/webm")) &&
+                        (it.width ?: 0) > 0
+                }
+                val cappedVideoFormats = allVideoFormats.filter { (it.height ?: 0) <= 1080 }
+                    .ifEmpty { allVideoFormats }
+                val videoFormat = cappedVideoFormats.minWithOrNull(
+                    compareBy<com.music.innertube.models.response.PlayerResponse.StreamingData.Format>(
+                        { kotlin.math.abs((it.height ?: 720) - 1080) },
+                        { if (it.mimeType.contains("av01", ignoreCase = true)) 1 else 0 },
+                        { if (it.mimeType.startsWith("video/mp4")) 0 else 1 },
+                        { -it.bitrate }
+                    )
+                )
 
                 if (videoFormat != null) {
                     val rawCandidate = findUrlOrNull(videoFormat, videoId, client) ?: videoFormat.url
@@ -881,8 +926,10 @@ object YouTubeRepository {
                         } ?: rawCandidate
 
                         if (isStreamUrlPlayable(candidateUrl)) {
-                            android.util.Log.i("YouTubeRepository", "Stream de video obtenido y validado vía ${client.clientName}: $candidateUrl")
-                            videoStreamUrlCache[videoId] = CachedUrl(candidateUrl, System.currentTimeMillis())
+                            android.util.Log.i("YouTubeRepository", "Stream de video validado vía ${client.clientName} itag=${videoFormat.itag}")
+                            val expiresSec = response.streamingData?.expiresInSeconds?.toLong() ?: (STREAM_URL_TTL_MS / 1000L)
+                            val ttlMs = (expiresSec * 1000L - 120_000L).coerceIn(60_000L, STREAM_URL_TTL_MS)
+                            putBounded(videoStreamUrlCache, videoId, CachedUrl(candidateUrl, System.currentTimeMillis() + ttlMs))
                             return@runCatching candidateUrl
                         } else {
                             android.util.Log.d("YouTubeRepository", "Stream de video vía ${client.clientName} rechazado en verificación de red")
@@ -905,43 +952,35 @@ object YouTubeRepository {
         }
     }
 
-    suspend fun getUserPlaylists(): Result<List<PlaylistItem>> = runCatching {
-        val result = YouTube.library("FEmusic_liked_playlists").getOrThrow()
-        val remote = result.items
-            .filterIsInstance<PlaylistItem>()
-            .filterNot { isLikedSongsEntry(it) }
-        remote.forEach { pl ->
-            if (pl.id.removePrefix("VL").startsWith("PL")) {
-                com.frito.music.data.repository.MigratedPlaylistsManager.save(pl)
-            }
-        }
-        val localMigrated = com.frito.music.data.repository.MigratedPlaylistsManager.getAll()
-        (localMigrated + remote).distinctBy { it.id }
-    }
+    suspend fun getUserPlaylists(): Result<List<PlaylistItem>> = getLikedPlaylists()
 
     suspend fun getFeaturedPlaylists(): Result<List<PlaylistItem>> = withContext(Dispatchers.IO) {
         runCatching {
-            val results = mutableListOf<PlaylistItem>()
-            val seenIds = mutableSetOf<String>()
-
             val queries = listOf("Top 50 Éxitos", "Tendencias Música", "Pop Latino Hits", "Rock Clásico")
-            for (query in queries) {
-                try {
-                    val searchResult = YouTube.search(query, YouTube.SearchFilter.FILTER_FEATURED_PLAYLIST).getOrNull()
-                    searchResult?.items?.filterIsInstance<PlaylistItem>()?.forEach { p ->
-                        if (p.id.isNotBlank() && seenIds.add(p.id)) {
-                            results.add(p)
+            val lists = coroutineScope {
+                queries.map { query ->
+                    async {
+                        try {
+                            YouTube.search(query, YouTube.SearchFilter.FILTER_FEATURED_PLAYLIST)
+                                .getOrNull()?.items?.filterIsInstance<PlaylistItem>().orEmpty()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            emptyList()
                         }
                     }
-                } catch (_: Exception) {}
+                }.awaitAll()
             }
-            results
+            lists.flatten()
+                .filter { it.id.isNotBlank() }
+                .distinctBy { it.id }
         }
     }
 
     suspend fun deletePlaylist(playlistId: String): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanId = playlistId.removePrefix("VL")
         com.frito.music.data.repository.MigratedPlaylistsManager.delete(cleanId)
+        com.frito.music.data.repository.MigratedPlaylistsManager.delete("VL$cleanId")
         YouTube.deletePlaylist(cleanId).map { }
     }
 
@@ -966,22 +1005,26 @@ object YouTubeRepository {
         YouTube.playlist(playlistId).getOrThrow()
     }
 
-    suspend fun createYouTubePlaylist(title: String, videoIds: List<String>? = null): Result<String> = runCatching {
-        val playlistId = YouTube.createPlaylist(title, videoIds) ?: throw Exception("Failed to create playlist")
-        val cleanId = playlistId.removePrefix("VL")
-        try {
-            YouTube.likePlaylist(cleanId, true)
-        } catch (_: Exception) {}
-        playlistId
-    }
+    suspend fun createYouTubePlaylist(title: String, videoIds: List<String>? = null): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val playlistId = YouTube.createPlaylist(title, videoIds)
+                    ?: throw Exception("Failed to create playlist")
+                val cleanId = playlistId.removePrefix("VL")
+                runCatching { YouTube.likePlaylist(cleanId, true).getOrThrow() }
+                playlistId
+            }
+        }
 
     suspend fun registerPlayback(videoId: String, playlistId: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
         YouTube.registerPlaybackForVideo(videoId, playlistId)
     }
 
-    suspend fun addToPlaylist(playlistId: String, videoId: String): Result<Unit> = runCatching {
-        YouTube.addToPlaylist(playlistId, videoId)
-        Unit
+    suspend fun addToPlaylist(playlistId: String, videoId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            YouTube.addToPlaylist(playlistId, videoId).getOrThrow()
+            Unit
+        }
     }
 
     /**
@@ -1011,31 +1054,6 @@ object YouTubeRepository {
     suspend fun searchAlbums(query: String): Result<List<AlbumItem>> = runCatching {
         val result = YouTube.search(query, YouTube.SearchFilter.FILTER_ALBUM)
         result.getOrThrow().items.filterIsInstance<AlbumItem>()
-    }
-
-    /**
-     * Obtiene los álbumes y sencillos oficiales de un artista a partir de su página de YouTube Music.
-     * Si el modelo de Innertube no trae 'artists', se auto-completa con el artista correspondiente.
-     */
-    suspend fun getArtistAlbums(browseId: String, artistName: String? = null): Result<List<AlbumItem>> = runCatching {
-        val artistPage = YouTube.artist(browseId).getOrThrow()
-        val name = artistName?.takeIf { it.isNotBlank() } ?: artistPage.artist.title
-        val albums = artistPage.sections
-            .flatMap { it.items }
-            .filterIsInstance<AlbumItem>()
-            .distinctBy { it.browseId }
-
-        if (albums.isNotEmpty()) {
-            albums.map { album ->
-                if (album.artists.isNullOrEmpty()) {
-                    album.copy(artists = listOf(Artist(name = name, id = browseId)))
-                } else album
-            }
-        } else if (name.isNotBlank()) {
-            searchAlbums(name).getOrDefault(emptyList()).take(6)
-        } else {
-            emptyList()
-        }
     }
 }
 

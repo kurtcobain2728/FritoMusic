@@ -41,19 +41,17 @@ import com.frito.music.data.repository.HiddenItemsManager
 import com.frito.music.ui.theme.LocalAppColors
 import com.frito.music.ui.viewmodels.HomeViewModel
 import com.frito.music.ui.viewmodels.PlayerViewModel
+import com.frito.music.ui.viewmodels.SelectedHomeTarget
 import com.frito.music.utils.FileOperations
-
-sealed class SelectedHomeItem {
-    data class Folder(val folder: FolderNode, val songCount: Int) : SelectedHomeItem()
-    data class Audio(val audio: AudioFile) : SelectedHomeItem()
-}
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     homeViewModel: HomeViewModel = viewModel(),
-    playerViewModel: PlayerViewModel = viewModel(),
-    isPlayerOpen: Boolean = false
+    playerViewModel: PlayerViewModel = viewModel()
 ) {
     val context = LocalContext.current
     val currentNode by homeViewModel.currentNode.collectAsState()
@@ -66,18 +64,33 @@ fun HomeScreen(
     val selectedFolderPaths by homeViewModel.selectedFolderPaths.collectAsState()
     val selectedAudioPaths by homeViewModel.selectedAudioPaths.collectAsState()
     val requestDeleteMultiple by homeViewModel.requestDeleteMultipleEvent.collectAsState()
+    val requestRename by homeViewModel.requestRenameEvent.collectAsState()
+    val coroutineScope = rememberCoroutineScope()
 
     // ── Modales y Diálogos ──
-    var selectedItemForModal by remember { mutableStateOf<SelectedHomeItem?>(null) }
-    var itemToRename by remember { mutableStateOf<SelectedHomeItem?>(null) }
+    var itemToRename by remember { mutableStateOf<SelectedHomeTarget?>(null) }
     var renameText by remember { mutableStateOf("") }
-    var itemToDelete by remember { mutableStateOf<SelectedHomeItem?>(null) }
     var showDeleteMultipleDialog by remember { mutableStateOf(false) }
 
     // Si desde la barra de acciones de MainActivity se pide borrar varios
     LaunchedEffect(requestDeleteMultiple) {
         if (requestDeleteMultiple) {
             showDeleteMultipleDialog = true
+        }
+    }
+
+    // Si desde la barra de acciones de MainActivity se pide renombrar el elemento seleccionado
+    LaunchedEffect(requestRename) {
+        if (requestRename) {
+            val target = homeViewModel.getSingleSelectedItem()
+            if (target != null) {
+                renameText = when (target) {
+                    is SelectedHomeTarget.Folder -> target.folder.name
+                    is SelectedHomeTarget.Audio -> target.audio.title
+                }
+                itemToRename = target
+            }
+            homeViewModel.resetRenameEvent()
         }
     }
 
@@ -91,16 +104,17 @@ fun HomeScreen(
         }
     }
 
-    val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_AUDIO
     } else {
         Manifest.permission.READ_EXTERNAL_STORAGE
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        if (isGranted) {
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val audioGranted = results[audioPermission] == true
+        if (audioGranted) {
             homeViewModel.rescan()
         } else {
             Toast.makeText(context, "Permiso denegado. No se puede cargar la música.", Toast.LENGTH_LONG).show()
@@ -108,16 +122,20 @@ fun HomeScreen(
     }
 
     LaunchedEffect(Unit) {
-        if (androidx.core.content.ContextCompat.checkSelfPermission(context, permission) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            homeViewModel.scanMusic()
-        } else {
-            permissionLauncher.launch(permission)
+        val needed = mutableListOf<String>()
+        if (androidx.core.content.ContextCompat.checkSelfPermission(context, audioPermission) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            needed.add(audioPermission)
         }
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             val writePermission = Manifest.permission.WRITE_EXTERNAL_STORAGE
             if (androidx.core.content.ContextCompat.checkSelfPermission(context, writePermission) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                permissionLauncher.launch(writePermission)
+                needed.add(writePermission)
             }
+        }
+        if (needed.isEmpty()) {
+            homeViewModel.scanMusic()
+        } else {
+            permissionsLauncher.launch(needed.toTypedArray())
         }
     }
 
@@ -149,7 +167,10 @@ fun HomeScreen(
             // ── Cabecera según el modo (Normal vs Selección Múltiple) ──
             if (isSelectionMode) {
                 val totalSelected = selectedFolderPaths.size + selectedAudioPaths.size
-                val isAllSelected = audios.isNotEmpty() && audios.all { selectedAudioPaths.contains(it.path) }
+                val hasItems = subfolders.isNotEmpty() || audios.isNotEmpty()
+                val isAllSelected = hasItems &&
+                    subfolders.all { selectedFolderPaths.contains(it.path) } &&
+                    audios.all { selectedAudioPaths.contains(it.path) }
 
                 Row(
                     modifier = Modifier
@@ -198,7 +219,10 @@ fun HomeScreen(
                             if (isAllSelected) {
                                 homeViewModel.deselectAll()
                             } else {
-                                homeViewModel.selectAll(emptyList(), audios.map { it.path })
+                                homeViewModel.selectAll(
+                                    subfolders.map { it.path },
+                                    audios.map { it.path }
+                                )
                             }
                         }
                     ) {
@@ -276,7 +300,11 @@ fun HomeScreen(
                             isSelectionMode = isSelectionMode,
                             isSelected = isSelected,
                             onClick = {
-                                homeViewModel.navigateToFolder(folder.name)
+                                if (isSelectionMode) {
+                                    homeViewModel.toggleFolder(folder.path)
+                                } else {
+                                    homeViewModel.navigateToFolder(folder)
+                                }
                             },
                             onLongClick = {
                                 if (isSelectionMode) {
@@ -320,179 +348,6 @@ fun HomeScreen(
         }
     }
 
-    // ── Modal BottomSheet Contextual (Pulsación Prolongada) ──
-    val modalItem = selectedItemForModal
-    if (modalItem != null) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { selectedItemForModal = null },
-            sheetState = sheetState,
-            containerColor = appColors.surface,
-            contentColor = appColors.textPrimary,
-            dragHandle = {
-                Box(
-                    modifier = Modifier
-                        .padding(top = 12.dp, bottom = 8.dp)
-                        .size(40.dp, 4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(appColors.textSecondary.copy(alpha = 0.3f))
-                )
-            }
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp)
-                    .padding(bottom = 36.dp)
-            ) {
-                // Encabezado del elemento seleccionado
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 16.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(appColors.background),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        when (modalItem) {
-                            is SelectedHomeItem.Folder -> {
-                                Icon(
-                                    imageVector = Icons.Default.Folder,
-                                    contentDescription = null,
-                                    tint = appColors.accent,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                            is SelectedHomeItem.Audio -> {
-                                if (modalItem.audio.albumUri != null) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
-                                            .data(modalItem.audio.albumUri)
-                                            .crossfade(300)
-                                            .build(),
-                                        contentDescription = null,
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentScale = ContentScale.Crop
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.MusicNote,
-                                        contentDescription = null,
-                                        tint = appColors.textSecondary,
-                                        modifier = Modifier.size(28.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(16.dp))
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = when (modalItem) {
-                                is SelectedHomeItem.Folder -> modalItem.folder.name
-                                is SelectedHomeItem.Audio -> modalItem.audio.title
-                            },
-                            color = appColors.textPrimary,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = when (modalItem) {
-                                is SelectedHomeItem.Folder -> "${modalItem.songCount} canciones • Carpeta"
-                                is SelectedHomeItem.Audio -> "${modalItem.audio.artist} • Archivo de audio"
-                            },
-                            color = appColors.textSecondary,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                HorizontalDivider(color = appColors.background, thickness = 1.dp)
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Opción 1: Ocultar
-                ModalOptionRow(
-                    icon = Icons.Default.VisibilityOff,
-                    title = "Ocultar",
-                    subtitle = "Ocultar de la pantalla de Inicio",
-                    iconTint = appColors.accent,
-                    appColors = appColors,
-                    onClick = {
-                        when (modalItem) {
-                            is SelectedHomeItem.Folder -> {
-                                HiddenItemsManager.hideFolder(modalItem.folder.path, modalItem.folder.name, modalItem.folder.realPath)
-                                Toast.makeText(context, "Carpeta «${modalItem.folder.name}» ocultada", Toast.LENGTH_SHORT).show()
-                            }
-                            is SelectedHomeItem.Audio -> {
-                                HiddenItemsManager.hideAudio(modalItem.audio.path, modalItem.audio.title)
-                                Toast.makeText(context, "Canción «${modalItem.audio.title}» ocultada", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                        selectedItemForModal = null
-                    }
-                )
-
-                // Opción 2: Renombrar
-                ModalOptionRow(
-                    icon = Icons.Default.Edit,
-                    title = "Renombrar",
-                    subtitle = "Cambiar el nombre del archivo o carpeta",
-                    iconTint = Color(0xFF00BCD4),
-                    appColors = appColors,
-                    onClick = {
-                        val currentName = when (modalItem) {
-                            is SelectedHomeItem.Folder -> modalItem.folder.name
-                            is SelectedHomeItem.Audio -> modalItem.audio.title
-                        }
-                        renameText = currentName
-                        itemToRename = modalItem
-                        selectedItemForModal = null
-                    }
-                )
-
-                // Opción 3: Eliminar
-                ModalOptionRow(
-                    icon = Icons.Default.Delete,
-                    title = "Eliminar",
-                    subtitle = "Eliminar permanentemente del dispositivo",
-                    iconTint = Color(0xFFE53935),
-                    appColors = appColors,
-                    onClick = {
-                        itemToDelete = modalItem
-                        selectedItemForModal = null
-                    }
-                )
-
-                // Opción 4: Seleccionar varios
-                ModalOptionRow(
-                    icon = Icons.Default.Checklist,
-                    title = "Seleccionar varios",
-                    subtitle = "Seleccionar varias carpetas o canciones",
-                    iconTint = Color(0xFFFFA000),
-                    appColors = appColors,
-                    onClick = {
-                        when (modalItem) {
-                            is SelectedHomeItem.Folder -> homeViewModel.enterSelectionMode(folderPath = modalItem.folder.path)
-                            is SelectedHomeItem.Audio -> homeViewModel.enterSelectionMode(audioPath = modalItem.audio.path)
-                        }
-                        selectedItemForModal = null
-                    }
-                )
-            }
-        }
-    }
-
     // ── Diálogo para Renombrar ──
     val renameTarget = itemToRename
     if (renameTarget != null) {
@@ -501,8 +356,8 @@ fun HomeScreen(
             title = {
                 Text(
                     text = when (renameTarget) {
-                        is SelectedHomeItem.Folder -> "Renombrar carpeta"
-                        is SelectedHomeItem.Audio -> "Renombrar canción"
+                        is SelectedHomeTarget.Folder -> "Renombrar carpeta"
+                        is SelectedHomeTarget.Audio -> "Renombrar canción"
                     },
                     color = appColors.textPrimary,
                     fontWeight = FontWeight.Bold
@@ -534,19 +389,25 @@ fun HomeScreen(
                 TextButton(
                     onClick = {
                         val clean = renameText.trim()
+                        val targetSnapshot = renameTarget
+                        itemToRename = null
                         if (clean.isNotBlank()) {
-                            val success = when (renameTarget) {
-                                is SelectedHomeItem.Folder -> FileOperations.renameFolder(context, renameTarget.folder, clean)
-                                is SelectedHomeItem.Audio -> FileOperations.renameAudio(context, renameTarget.audio, clean)
-                            }
-                            if (success) {
-                                homeViewModel.rescan()
-                                Toast.makeText(context, "Renombrado con éxito", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(context, "No se pudo renombrar el archivo", Toast.LENGTH_SHORT).show()
+                            coroutineScope.launch {
+                                val success = withContext(Dispatchers.IO) {
+                                    when (targetSnapshot) {
+                                        is SelectedHomeTarget.Folder -> FileOperations.renameFolder(context, targetSnapshot.folder, clean)
+                                        is SelectedHomeTarget.Audio -> FileOperations.renameAudio(context, targetSnapshot.audio, clean)
+                                    }
+                                }
+                                if (success) {
+                                    homeViewModel.exitSelectionMode()
+                                    homeViewModel.rescan()
+                                    Toast.makeText(context, "Renombrado con éxito", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "No se pudo renombrar el archivo", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }
-                        itemToRename = null
                     }
                 ) {
                     Text("Guardar", color = appColors.accent, fontWeight = FontWeight.Bold)
@@ -562,63 +423,10 @@ fun HomeScreen(
         )
     }
 
-    // ── Diálogo de Confirmación para Eliminar (Individual) ──
-    val deleteTarget = itemToDelete
-    if (deleteTarget != null) {
-        AlertDialog(
-            onDismissRequest = { itemToDelete = null },
-            title = {
-                Text(
-                    text = when (deleteTarget) {
-                        is SelectedHomeItem.Folder -> "¿Eliminar carpeta permanentemente?"
-                        is SelectedHomeItem.Audio -> "¿Eliminar canción permanentemente?"
-                    },
-                    color = Color(0xFFE53935),
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Text(
-                    text = when (deleteTarget) {
-                        is SelectedHomeItem.Folder -> "Se eliminará la carpeta «${deleteTarget.folder.name}» y todas las canciones que contiene de tu almacenamiento. Esta acción no se puede deshacer."
-                        is SelectedHomeItem.Audio -> "Se eliminará el archivo «${deleteTarget.audio.title}» de tu almacenamiento de forma permanente. Esta acción no se puede deshacer."
-                    },
-                    color = appColors.textSecondary,
-                    fontSize = 14.sp
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val success = when (deleteTarget) {
-                            is SelectedHomeItem.Folder -> FileOperations.deleteFolder(context, deleteTarget.folder)
-                            is SelectedHomeItem.Audio -> FileOperations.deleteAudio(context, deleteTarget.audio)
-                        }
-                        if (success) {
-                            homeViewModel.rescan()
-                            Toast.makeText(context, "Eliminado con éxito", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(context, "No se pudo eliminar", Toast.LENGTH_SHORT).show()
-                        }
-                        itemToDelete = null
-                    }
-                ) {
-                    Text("Eliminar", color = Color(0xFFE53935), fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { itemToDelete = null }) {
-                    Text("Cancelar", color = appColors.textSecondary)
-                }
-            },
-            containerColor = appColors.surface,
-            shape = RoundedCornerShape(20.dp)
-        )
-    }
-
     // ── Diálogo de Confirmación para Eliminar Varios ──
     if (showDeleteMultipleDialog) {
-        val totalSelected = selectedFolderPaths.size + selectedAudioPaths.size
+        val (foldersToDelete, audiosToDelete) = homeViewModel.getSelectedFoldersAndAudios()
+        val totalSelected = foldersToDelete.size + audiosToDelete.size
         AlertDialog(
             onDismissRequest = {
                 showDeleteMultipleDialog = false
@@ -641,21 +449,27 @@ fun HomeScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        // Eliminar carpetas seleccionadas
-                        subfolders
-                            .filter { selectedFolderPaths.contains(it.path) }
-                            .forEach { FileOperations.deleteFolder(context, it) }
-
-                        // Eliminar audios seleccionados
-                        audios
-                            .filter { selectedAudioPaths.contains(it.path) }
-                            .forEach { FileOperations.deleteAudio(context, it) }
-
-                        homeViewModel.rescan()
-                        Toast.makeText(context, "$totalSelected elementos eliminados", Toast.LENGTH_SHORT).show()
-
-                        homeViewModel.exitSelectionMode()
                         showDeleteMultipleDialog = false
+                        coroutineScope.launch {
+                            val deletedCount = withContext(Dispatchers.IO) {
+                                var count = 0
+                                foldersToDelete.forEach { folder ->
+                                    if (FileOperations.deleteFolder(context, folder)) count++
+                                }
+                                audiosToDelete.forEach { audio ->
+                                    if (FileOperations.deleteAudio(context, audio)) count++
+                                }
+                                count
+                            }
+                            homeViewModel.exitSelectionMode()
+                            homeViewModel.rescan()
+                            val msg = if (deletedCount > 0) {
+                                "$deletedCount de $totalSelected elementos eliminados"
+                            } else {
+                                "No se pudieron eliminar los elementos seleccionados"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
                     }
                 ) {
                     Text("Eliminar todos", color = Color(0xFFE53935), fontWeight = FontWeight.Bold)
@@ -674,57 +488,6 @@ fun HomeScreen(
             containerColor = appColors.surface,
             shape = RoundedCornerShape(20.dp)
         )
-    }
-}
-
-@Composable
-fun ModalOptionRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    iconTint: Color,
-    appColors: com.frito.music.ui.theme.AppColors,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable { onClick() }
-            .padding(vertical = 12.dp, horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
-                .background(iconTint.copy(alpha = 0.15f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-
-        Spacer(modifier = Modifier.width(16.dp))
-
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                color = appColors.textPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                color = appColors.textSecondary,
-                fontSize = 13.sp
-            )
-        }
     }
 }
 

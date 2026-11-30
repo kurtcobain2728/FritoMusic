@@ -17,7 +17,9 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.MusicNote
@@ -32,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,10 +54,12 @@ import kotlinx.coroutines.launch
 fun StreamPlaylistsScreen(
     streamViewModel: StreamViewModel,
     onPlaylistClick: (String) -> Unit,
-    onLoginClick: () -> Unit = {}
+    onLoginClick: () -> Unit = {},
+    onBack: () -> Unit = {}
 ) {
     val appColors = LocalAppColors.current
     val haptics = rememberAppHaptics()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0: YT, 1: Destacadas
@@ -67,10 +72,6 @@ fun StreamPlaylistsScreen(
 
     val featuredPlaylists by streamViewModel.featuredPlaylists.collectAsState()
     val isLoadingFeatured by streamViewModel.isLoadingFeatured.collectAsState()
-
-    LaunchedEffect(Unit) {
-        streamViewModel.loadUserPlaylists()
-    }
 
     LaunchedEffect(selectedTab) {
         if (selectedTab == 0) {
@@ -89,9 +90,17 @@ fun StreamPlaylistsScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 48.dp, start = 20.dp, end = 20.dp, bottom = 12.dp),
+                .statusBarsPadding()
+                .padding(top = 12.dp, start = 12.dp, end = 20.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Volver",
+                    tint = appColors.textPrimary
+                )
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Playlists",
@@ -503,6 +512,9 @@ fun StreamPlaylistsScreen(
                             val success = streamViewModel.deleteUserPlaylist(playlist.id)
                             isDeleting = false
                             playlistToDelete = null
+                            if (!success) {
+                                Toast.makeText(context, "No se pudo eliminar la playlist", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),

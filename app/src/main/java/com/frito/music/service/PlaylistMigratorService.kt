@@ -1,16 +1,22 @@
 package com.frito.music.service
 
+import com.frito.music.data.network.yt.PlaybackHttpClient
 import com.music.innertube.YouTube
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicInteger
 
 data class MigratedTrack(
     val title: String,
@@ -52,44 +58,58 @@ object PlaylistMigratorService {
         }
     }
 
-    private fun httpGet(urlStr: String, followRedirects: Boolean = true): Pair<Int, String> {
-        var currentUrl = urlStr
-        var redirects = 0
-        while (redirects < 5) {
-            val url = URL(currentUrl)
-            val conn = url.openConnection() as HttpURLConnection
-            conn.requestMethod = "GET"
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = 12000
-            conn.readTimeout = 12000
-            conn.setRequestProperty("User-Agent", USER_AGENT)
-            conn.setRequestProperty("Accept-Language", "es-419,es;q=0.9,en;q=0.8")
-            conn.connect()
+    private fun httpGet(urlStr: String): Triple<Int, String, String> {
+        val request = Request.Builder()
+            .url(urlStr)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept-Language", "es-419,es;q=0.9,en;q=0.8")
+            .build()
+        PlaybackHttpClient.client.newCall(request).execute().use { response ->
+            val status = response.code
+            val finalUrl = response.request.url.toString()
+            val body = response.body.string()
+            return Triple(status, body, finalUrl)
+        }
+    }
 
-            val status = conn.responseCode
-            if (followRedirects && (status == HttpURLConnection.HTTP_MOVED_PERM ||
-                        status == HttpURLConnection.HTTP_MOVED_TEMP ||
-                        status == 307 || status == 308)) {
-                val loc = conn.getHeaderField("Location")
-                if (!loc.isNullOrBlank()) {
-                    currentUrl = loc
-                    redirects++
-                    continue
+    private fun unescapeHtml(raw: String): String {
+        if (!raw.contains('&')) return raw
+        var out = raw
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+        out = Regex("&#(\\d+);").replace(out) { m ->
+            m.groupValues[1].toIntOrNull()?.let { Char(it).toString() } ?: m.value
+        }
+        out = Regex("&#x([0-9a-fA-F]+);").replace(out) { m ->
+            m.groupValues[1].toIntOrNull(16)?.let { Char(it).toString() } ?: m.value
+        }
+        return out
+    }
+
+    private fun extractArtistName(trackObj: JSONObject, defaultArtist: String): String {
+        val objArtist = trackObj.optJSONObject("byArtist")?.optString("name")?.takeIf { it.isNotBlank() }
+        if (objArtist != null) return unescapeHtml(objArtist)
+
+        val arrArtist = trackObj.optJSONArray("byArtist")
+        if (arrArtist != null && arrArtist.length() > 0) {
+            val names = buildList {
+                for (i in 0 until arrArtist.length()) {
+                    val name = arrArtist.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }
+                        ?: arrArtist.optString(i).takeIf { it.isNotBlank() && it != "null" }
+                    if (name != null) add(unescapeHtml(name))
                 }
             }
-
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            if (stream == null) return Pair(status, "")
-            val reader = BufferedReader(InputStreamReader(stream))
-            val sb = StringBuilder()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                sb.append(line).append("\n")
-            }
-            reader.close()
-            return Pair(status, sb.toString())
+            if (names.isNotEmpty()) return names.joinToString(", ")
         }
-        throw Exception("Demasiadas redirecciones")
+
+        val strArtist = trackObj.optString("byArtist").takeIf { it.isNotBlank() && it != "null" && !it.startsWith("{") && !it.startsWith("[") }
+        return strArtist?.let { unescapeHtml(it) } ?: defaultArtist
     }
 
     suspend fun parsePlaylistUrl(url: String): MigratedPlaylist = withContext(Dispatchers.IO) {
@@ -118,7 +138,7 @@ object PlaylistMigratorService {
         val playlistId = sub.substringBefore('/').substringBefore('?')
         val embedUrl = "https://open.spotify.com/embed/playlist/$playlistId"
 
-        val (status, body) = httpGet(embedUrl)
+        val (status, body, _) = httpGet(embedUrl)
         if (status != 200) {
             throw Exception("No se pudo acceder a la lista de Spotify (código $status).")
         }
@@ -179,8 +199,9 @@ object PlaylistMigratorService {
 
     private fun parseDeezer(url: String): MigratedPlaylist {
         var targetUrl = url
-        if (url.contains("deezer.page.link")) {
-            val (status, _) = httpGet(url, followRedirects = true)
+        if (url.contains("deezer.page.link", ignoreCase = true)) {
+            val (_, _, finalUrl) = httpGet(url)
+            targetUrl = finalUrl
         }
 
         val parsed = URL(targetUrl)
@@ -192,7 +213,7 @@ object PlaylistMigratorService {
         val sub = path.substring(playlistIdx + "/playlist/".length)
         val playlistId = sub.substringBefore('/').substringBefore('?')
 
-        val (status, body) = httpGet("https://api.deezer.com/playlist/$playlistId")
+        val (status, body, _) = httpGet("https://api.deezer.com/playlist/$playlistId")
         if (status != 200) {
             throw Exception("Error al consultar lista en Deezer (código $status).")
         }
@@ -275,13 +296,14 @@ object PlaylistMigratorService {
     }
 
     private fun parseAppleMusic(url: String): MigratedPlaylist {
-        val (status, body) = httpGet(url)
+        val (status, body, _) = httpGet(url)
         if (status != 200) {
             throw Exception("No se pudo acceder a la página de Apple Music (código $status).")
         }
 
-        val ogTitle = Regex("""<meta property="og:title" content="(.*?)"""").find(body)?.groupValues?.get(1) ?: "Lista de Apple Music"
-        val ogImage = Regex("""<meta property="og:image" content="(.*?)"""").find(body)?.groupValues?.get(1)
+        val ogTitle = Regex("""<meta property="og:title" content="(.*?)"""").find(body)?.groupValues?.get(1)?.let { unescapeHtml(it) }
+            ?: "Lista de Apple Music"
+        val ogImage = Regex("""<meta property="og:image" content="(.*?)"""").find(body)?.groupValues?.get(1)?.let { unescapeHtml(it) }
 
         val tracks = mutableListOf<MigratedTrack>()
         val jsonLdMatches = Regex("""<script type="application/ld\+json">(.*?)</script>""", RegexOption.DOT_MATCHES_ALL).findAll(body)
@@ -291,8 +313,8 @@ object PlaylistMigratorService {
                 val rawTracks = json.optJSONArray("track") ?: continue
                 for (i in 0 until rawTracks.length()) {
                     val t = rawTracks.optJSONObject(i) ?: continue
-                    val name = t.optString("name")
-                    val artist = t.optJSONObject("byArtist")?.optString("name") ?: "Apple Music"
+                    val name = unescapeHtml(t.optString("name"))
+                    val artist = extractArtistName(t, "Apple Music")
                     if (name.isNotBlank()) {
                         tracks.add(MigratedTrack(title = name, artist = artist))
                     }
@@ -316,22 +338,22 @@ object PlaylistMigratorService {
 
     private fun parseSoundCloud(url: String): MigratedPlaylist {
         val oEmbedUrl = "https://soundcloud.com/oembed?url=" + URLEncoder.encode(url, "UTF-8") + "&format=json"
-        val (status, oBody) = httpGet(oEmbedUrl)
+        val (status, oBody, _) = httpGet(oEmbedUrl)
         if (status != 200) {
             throw Exception("No se pudo acceder a la lista de SoundCloud (código $status).")
         }
         val oData = JSONObject(oBody)
-        val title = oData.optString("title", "Lista de SoundCloud")
-        val author = oData.optString("author_name", "SoundCloud")
+        val title = unescapeHtml(oData.optString("title", "Lista de SoundCloud"))
+        val author = unescapeHtml(oData.optString("author_name", "SoundCloud"))
         val coverUrl = oData.optString("thumbnail_url").takeIf { it.isNotBlank() }
 
         val tracks = mutableListOf<MigratedTrack>()
-        val (pageStatus, pageBody) = httpGet(url)
+        val (pageStatus, pageBody, _) = httpGet(url)
         if (pageStatus == 200) {
             val trackRegex = Regex("""<article itemprop="track" itemscope[^>]*>.*?<h2 itemprop="name"><a[^>]*>(.*?)</a>.*?itemprop="byArtist"[^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
             for (m in trackRegex.findAll(pageBody)) {
-                val tTitle = m.groupValues[1].trim()
-                val tArtist = m.groupValues[2].trim().ifBlank { author }
+                val tTitle = unescapeHtml(m.groupValues[1].trim())
+                val tArtist = unescapeHtml(m.groupValues[2].trim()).ifBlank { author }
                 if (tTitle.isNotBlank()) {
                     tracks.add(MigratedTrack(title = tTitle, artist = tArtist))
                 }
@@ -352,23 +374,24 @@ object PlaylistMigratorService {
     }
 
     private fun parseTidal(url: String): MigratedPlaylist {
-        val (status, body) = httpGet(url)
+        val (status, body, _) = httpGet(url)
         if (status != 200) {
             throw Exception("No se pudo acceder a la lista de Tidal (código $status).")
         }
-        val title = Regex("""<meta property="og:title" content="(.*?)"""").find(body)?.groupValues?.get(1) ?: "Lista de Tidal"
-        val coverUrl = Regex("""<meta property="og:image" content="(.*?)"""").find(body)?.groupValues?.get(1)
+        val title = Regex("""<meta property="og:title" content="(.*?)"""").find(body)?.groupValues?.get(1)?.let { unescapeHtml(it) }
+            ?: "Lista de Tidal"
+        val coverUrl = Regex("""<meta property="og:image" content="(.*?)"""").find(body)?.groupValues?.get(1)?.let { unescapeHtml(it) }
 
         val tracks = mutableListOf<MigratedTrack>()
-        val jsonMatch = Regex("""<script type="application/ld\+json">(.*?)</script>""", RegexOption.DOT_MATCHES_ALL).find(body)
-        if (jsonMatch != null) {
+        val jsonLdMatches = Regex("""<script type="application/ld\+json">(.*?)</script>""", RegexOption.DOT_MATCHES_ALL).findAll(body)
+        for (jsonMatch in jsonLdMatches) {
             try {
                 val json = JSONObject(jsonMatch.groupValues[1])
-                val rawTracks = json.optJSONArray("track") ?: JSONArray()
+                val rawTracks = json.optJSONArray("track") ?: continue
                 for (i in 0 until rawTracks.length()) {
                     val t = rawTracks.optJSONObject(i) ?: continue
-                    val tName = t.optString("name")
-                    val tArtist = t.optJSONObject("byArtist")?.optString("name") ?: "Tidal"
+                    val tName = unescapeHtml(t.optString("name"))
+                    val tArtist = extractArtistName(t, "Tidal")
                     if (tName.isNotBlank()) {
                         tracks.add(MigratedTrack(title = tName, artist = tArtist))
                     }
@@ -393,32 +416,36 @@ object PlaylistMigratorService {
         onProgress: (current: Int, total: Int, currentSong: String) -> Unit
     ): Int = withContext(Dispatchers.IO) {
         val total = playlist.tracks.size
-        var resolvedCount = 0
+        val completed = AtomicInteger(0)
+        val resolvedCount = AtomicInteger(0)
+        val semaphore = Semaphore(3)
 
-        for (i in 0 until total) {
-            val track = playlist.tracks[i]
-            onProgress(i + 1, total, "${track.artist} - ${track.title}")
-
-            if (!track.resolvedVideoId.isNullOrBlank()) {
-                resolvedCount++
-                continue
-            }
-
-            try {
-                val query = "${track.artist} ${track.title}".trim()
-                val result = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG)
-                val songs = result.getOrNull()?.items?.filterIsInstance<com.music.innertube.models.SongItem>()
-                if (!songs.isNullOrEmpty()) {
-                    track.resolvedVideoId = songs.first().id
-                    resolvedCount++
+        coroutineScope {
+            playlist.tracks.map { track ->
+                async {
+                    semaphore.withPermit {
+                        if (!track.resolvedVideoId.isNullOrBlank()) {
+                            resolvedCount.incrementAndGet()
+                        } else {
+                            try {
+                                val query = "${track.artist} ${track.title}".trim()
+                                val result = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG)
+                                val songs = result.getOrNull()?.items?.filterIsInstance<com.music.innertube.models.SongItem>()
+                                if (!songs.isNullOrEmpty()) {
+                                    track.resolvedVideoId = songs.first().id
+                                    resolvedCount.incrementAndGet()
+                                }
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                            }
+                        }
+                        val done = completed.incrementAndGet()
+                        onProgress(done, total, "${track.artist} - ${track.title}")
+                    }
                 }
-            } catch (_: Exception) {}
-
-            if (i % 5 == 0 && i > 0) {
-                delay(150L)
-            }
+            }.awaitAll()
         }
-        resolvedCount
+        resolvedCount.get()
     }
 
     suspend fun syncToYouTubeAccount(playlist: MigratedPlaylist): String = withContext(Dispatchers.IO) {
@@ -430,40 +457,56 @@ object PlaylistMigratorService {
             throw Exception("No hay canciones resueltas en YouTube para crear la lista.")
         }
 
-        var batchSucceeded = true
-        val playlistId = try {
-            YouTube.createPlaylist(playlist.title, videoIds)
+        var batchSucceeded = false
+        var playlistId: String? = null
+        try {
+            val created = YouTube.createPlaylist(playlist.title, videoIds)
+            if (!created.isNullOrBlank()) {
+                playlistId = created
+                batchSucceeded = true
+            }
         } catch (e: Exception) {
-            batchSucceeded = false
+            if (e is CancellationException) throw e
             android.util.Log.w("PlaylistMigrator", "Fallo al crear playlist con canciones en lote, reintentando...", e)
-            null
-        } ?: YouTube.createPlaylist(playlist.title)
-          ?: throw Exception("No se pudo crear la lista en tu cuenta de YouTube Music.")
+        }
+        if (playlistId.isNullOrBlank()) {
+            playlistId = YouTube.createPlaylist(playlist.title)
+                ?.takeIf { it.isNotBlank() }
+                ?: throw Exception("No se pudo crear la lista en tu cuenta de YouTube Music.")
+        }
 
         val cleanId = playlistId.removePrefix("VL")
 
         // Si la creación en lote falló y se creó vacía, agregamos los videos uno a uno
         if (!batchSucceeded) {
+            var addedCount = 0
             for (id in videoIds) {
                 try {
-                    YouTube.addToPlaylist(cleanId, id)
+                    YouTube.addToPlaylist(cleanId, id).getOrThrow()
+                    addedCount++
                     delay(80L)
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     android.util.Log.w("PlaylistMigrator", "Error agregando video $id a $cleanId", e)
                 }
+            }
+            if (addedCount == 0) {
+                throw Exception("Se creó la lista vacía, pero no se pudieron añadir las canciones.")
             }
         }
 
         // Vincular a la biblioteca de YouTube Music con Like/Save para que aparezca en FEmusic_liked_playlists
         try {
-            YouTube.likePlaylist(cleanId, true)
+            YouTube.likePlaylist(cleanId, true).getOrThrow()
             android.util.Log.i("PlaylistMigrator", "Playlist $cleanId vinculada a la biblioteca de YouTube")
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             android.util.Log.w("PlaylistMigrator", "Aviso al dar like a la playlist $cleanId", e)
         }
 
         // Guardar copia persistente inmediata en MigratedPlaylistsManager
-        val cover = playlist.coverUrl ?: playlist.tracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
+        val cover = playlist.coverUrl?.takeIf { it.isNotBlank() }
+            ?: playlist.tracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
             ?: "https://i.ytimg.com/vi/${videoIds.firstOrNull()}/hqdefault.jpg"
 
         val item = com.music.innertube.models.PlaylistItem(

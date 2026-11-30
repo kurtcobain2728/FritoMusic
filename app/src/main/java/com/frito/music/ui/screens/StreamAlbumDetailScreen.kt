@@ -63,12 +63,35 @@ fun StreamAlbumDetailScreen(
             .background(appColors.background)
     ) {
         if (isLoading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = Color(0xFF1DB954))
+            Box(modifier = Modifier.fillMaxSize()) {
+                CircularProgressIndicator(
+                    color = Color(0xFF1DB954),
+                    modifier = Modifier.align(Alignment.Center)
+                )
+                Box(
+                    modifier = Modifier
+                        .statusBarsPadding()
+                        .padding(top = 12.dp, start = 16.dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(appColors.surface)
+                        .clickable { onBack() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Volver",
+                        tint = appColors.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
             }
         } else if (errorMessage != null) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
                     Text(
                         text = errorMessage ?: "",
                         color = Color.Red,
@@ -80,8 +103,25 @@ fun StreamAlbumDetailScreen(
                             containerColor = Color(0xFF1DB954)
                         )
                     ) {
-                        Text("Reintentar")
+                        Text("Reintentar", color = Color.White)
                     }
+                }
+                Box(
+                    modifier = Modifier
+                        .statusBarsPadding()
+                        .padding(top = 12.dp, start = 16.dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(appColors.surface)
+                        .clickable { onBack() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Volver",
+                        tint = appColors.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
         } else if (albumPage != null) {
@@ -130,9 +170,9 @@ fun StreamAlbumDetailScreen(
                                 .align(Alignment.BottomCenter)
                                 .background(
                                     Brush.verticalGradient(
-                                        colors = listOf(Color.Transparent, appColors.background),
-                                        startY = 0f,
-                                        endY = Float.POSITIVE_INFINITY
+                                        0f to Color.Transparent,
+                                        0.45f to appColors.background.copy(alpha = 0.72f),
+                                        1f to appColors.background
                                     )
                                 )
                         )
@@ -143,7 +183,7 @@ fun StreamAlbumDetailScreen(
                         ) {
                             Text(
                                 text = album.title,
-                                color = Color.White,
+                                color = appColors.textPrimary,
                                 fontSize = 28.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 maxLines = 2,
@@ -152,13 +192,13 @@ fun StreamAlbumDetailScreen(
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = artistName,
-                                color = Color.White.copy(alpha = 0.7f),
+                                color = appColors.textSecondary,
                                 fontSize = 16.sp
                             )
                             if (songs.isNotEmpty()) {
                                 Text(
                                     text = "${songs.size} canciones",
-                                    color = Color.White.copy(alpha = 0.5f),
+                                    color = appColors.textSecondary.copy(alpha = 0.8f),
                                     fontSize = 14.sp
                                 )
                             }
@@ -205,6 +245,7 @@ fun StreamAlbumDetailScreen(
                                 )
                             }
 
+                            val accentContentColor = com.frito.music.ui.theme.textColorForBackground(appColors.accent)
                             Button(
                                 onClick = {
                                     showAlbumDownloadSheet = true
@@ -213,7 +254,8 @@ fun StreamAlbumDetailScreen(
                                     .weight(1f)
                                     .height(48.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = appColors.accent
+                                    containerColor = appColors.accent,
+                                    contentColor = accentContentColor
                                 ),
                                 shape = RoundedCornerShape(24.dp),
                                 contentPadding = PaddingValues(horizontal = 8.dp)
@@ -221,13 +263,13 @@ fun StreamAlbumDetailScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Download,
                                     contentDescription = null,
-                                    tint = Color.White,
+                                    tint = accentContentColor,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = "Obtener Álbum",
-                                    color = Color.White,
+                                    color = accentContentColor,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
                                     maxLines = 1,

@@ -142,9 +142,13 @@ fun LibraryScreen(homeViewModel: HomeViewModel, playerViewModel: PlayerViewModel
             ) { index, song ->
                 val isFavorite = favorites.contains(song.path)
                 Box(modifier = Modifier.animateItemPlacement()) {
-                    AudioFileRowUI(song = song, isFavorite = isFavorite, appColors = appColors) {
-                        playerViewModel.playAudios(sortedSongs, index)
-                    }
+                    AudioFileRowUI(
+                        song = song,
+                        isFavorite = isFavorite,
+                        appColors = appColors,
+                        onToggleFavorite = { playerViewModel.toggleFavorite(song.path) },
+                        onClick = { playerViewModel.playAudios(sortedSongs, index) }
+                    )
                 }
             }
         }
@@ -170,7 +174,13 @@ fun FilterChipUI(text: String, isSelected: Boolean, appColors: com.frito.music.u
 }
 
 @Composable
-fun AudioFileRowUI(song: AudioFile, isFavorite: Boolean, appColors: com.frito.music.ui.theme.AppColors, onClick: () -> Unit) {
+fun AudioFileRowUI(
+    song: AudioFile,
+    isFavorite: Boolean,
+    appColors: com.frito.music.ui.theme.AppColors,
+    onToggleFavorite: (() -> Unit)? = null,
+    onClick: () -> Unit
+) {
     val durationText = String.format("%02d:%02d", 
         TimeUnit.MILLISECONDS.toMinutes(song.durationMs),
         TimeUnit.MILLISECONDS.toSeconds(song.durationMs) - 
@@ -249,7 +259,17 @@ fun AudioFileRowUI(song: AudioFile, isFavorite: Boolean, appColors: com.frito.mu
             imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
             contentDescription = "Like",
             tint = if (isFavorite) Color(0xFFFF6B6B) else appColors.textSecondary,
-            modifier = Modifier.size(20.dp)
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .then(
+                    if (onToggleFavorite != null) {
+                        Modifier.clickable { onToggleFavorite() }
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(4.dp)
         )
         
         Spacer(modifier = Modifier.width(12.dp))

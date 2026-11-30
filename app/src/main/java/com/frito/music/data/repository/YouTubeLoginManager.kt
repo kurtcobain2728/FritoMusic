@@ -2,9 +2,12 @@ package com.frito.music.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.frito.music.data.preferences.SecurePrefsHelper
 import com.music.innertube.YouTube
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,7 +23,11 @@ object YouTubeLoginManager {
     private const val KEY_ACCOUNT_HANDLE = "account_handle"
     private const val KEY_ACCOUNT_AVATAR = "account_avatar"
 
+    @Volatile
     private var prefs: SharedPreferences? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var fetchAccountJob: Job? = null
 
     private val _accountAvatar = MutableStateFlow("")
     val accountAvatar: StateFlow<String> = _accountAvatar.asStateFlow()
@@ -34,11 +41,15 @@ object YouTubeLoginManager {
     private val _isLoggedIn = MutableStateFlow(false)
     val isLoggedIn: StateFlow<Boolean> = _isLoggedIn.asStateFlow()
 
+    @Synchronized
     fun init(context: Context) {
-        prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        _accountAvatar.value = prefs?.getString(KEY_ACCOUNT_AVATAR, "") ?: ""
-        _accountName.value = prefs?.getString(KEY_ACCOUNT_NAME, "") ?: ""
-        _accountEmail.value = prefs?.getString(KEY_ACCOUNT_EMAIL, "") ?: ""
+        if (prefs != null) return
+        val appContext = context.applicationContext
+        val sp = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = sp
+        _accountAvatar.value = sp.getString(KEY_ACCOUNT_AVATAR, "") ?: ""
+        _accountName.value = sp.getString(KEY_ACCOUNT_NAME, "") ?: ""
+        _accountEmail.value = SecurePrefsHelper.getSecret(sp, KEY_ACCOUNT_EMAIL) ?: ""
         _isLoggedIn.value = !getCookie().isNullOrEmpty()
     }
 
@@ -47,15 +58,18 @@ object YouTubeLoginManager {
     }
 
     fun getCookie(): String? {
-        return prefs?.getString(KEY_COOKIE, null)
+        val sp = prefs ?: return null
+        return SecurePrefsHelper.getSecret(sp, KEY_COOKIE)
     }
 
     fun getVisitorData(): String {
-        return prefs?.getString(KEY_VISITOR_DATA, "") ?: ""
+        val sp = prefs ?: return ""
+        return SecurePrefsHelper.getSecret(sp, KEY_VISITOR_DATA) ?: ""
     }
 
     fun getDataSyncId(): String {
-        return prefs?.getString(KEY_DATA_SYNC_ID, "") ?: ""
+        val sp = prefs ?: return ""
+        return SecurePrefsHelper.getSecret(sp, KEY_DATA_SYNC_ID) ?: ""
     }
 
     fun getAccountName(): String {
@@ -63,7 +77,8 @@ object YouTubeLoginManager {
     }
 
     fun getAccountEmail(): String {
-        return prefs?.getString(KEY_ACCOUNT_EMAIL, "") ?: ""
+        val sp = prefs ?: return ""
+        return SecurePrefsHelper.getSecret(sp, KEY_ACCOUNT_EMAIL) ?: ""
     }
 
     fun getAccountHandle(): String {
@@ -75,31 +90,32 @@ object YouTubeLoginManager {
     }
 
     fun saveLogin(cookie: String, visitorData: String, dataSyncId: String) {
-        prefs?.edit()?.apply {
-            putString(KEY_COOKIE, cookie)
-            putString(KEY_VISITOR_DATA, visitorData)
-            putString(KEY_DATA_SYNC_ID, dataSyncId)
-            apply()
-        }
-        _isLoggedIn.value = true
+        val sp = prefs ?: return
+        SecurePrefsHelper.putSecret(sp, KEY_COOKIE, cookie)
+        SecurePrefsHelper.putSecret(sp, KEY_VISITOR_DATA, visitorData)
+        SecurePrefsHelper.putSecret(sp, KEY_DATA_SYNC_ID, dataSyncId)
+        _isLoggedIn.value = cookie.isNotEmpty()
     }
 
     fun saveVisitorData(visitorData: String) {
-        prefs?.edit()?.putString(KEY_VISITOR_DATA, visitorData)?.apply()
+        val sp = prefs ?: return
+        SecurePrefsHelper.putSecret(sp, KEY_VISITOR_DATA, visitorData)
     }
 
     fun saveDataSyncId(dataSyncId: String) {
-        prefs?.edit()?.putString(KEY_DATA_SYNC_ID, dataSyncId)?.apply()
+        val sp = prefs ?: return
+        SecurePrefsHelper.putSecret(sp, KEY_DATA_SYNC_ID, dataSyncId)
     }
 
     fun saveAccountInfo(name: String, email: String, handle: String, avatarUrl: String = "") {
-        prefs?.edit()?.apply {
+        val sp = prefs ?: return
+        sp.edit().apply {
             putString(KEY_ACCOUNT_NAME, name)
-            putString(KEY_ACCOUNT_EMAIL, email)
             putString(KEY_ACCOUNT_HANDLE, handle)
             putString(KEY_ACCOUNT_AVATAR, avatarUrl)
             apply()
         }
+        SecurePrefsHelper.putSecret(sp, KEY_ACCOUNT_EMAIL, email)
         _accountName.value = name
         _accountEmail.value = email
         _accountAvatar.value = avatarUrl
@@ -120,8 +136,10 @@ object YouTubeLoginManager {
 
     fun fetchAccountInfo() {
         if (!isLoggedIn()) return
-        CoroutineScope(Dispatchers.IO).launch {
+        fetchAccountJob?.cancel()
+        fetchAccountJob = scope.launch {
             YouTube.accountInfo().onSuccess { accountInfo ->
+                if (!isLoggedIn()) return@onSuccess
                 saveAccountInfo(
                     name = accountInfo.name,
                     email = accountInfo.email ?: "",
@@ -135,7 +153,18 @@ object YouTubeLoginManager {
     }
 
     fun logout() {
-        prefs?.edit()?.clear()?.apply()
+        fetchAccountJob?.cancel()
+        fetchAccountJob = null
+        prefs?.edit()?.apply {
+            remove(KEY_COOKIE)
+            remove(KEY_VISITOR_DATA)
+            remove(KEY_DATA_SYNC_ID)
+            remove(KEY_ACCOUNT_NAME)
+            remove(KEY_ACCOUNT_EMAIL)
+            remove(KEY_ACCOUNT_HANDLE)
+            remove(KEY_ACCOUNT_AVATAR)
+            apply()
+        }
         YouTube.cookie = null
         YouTube.visitorData = null
         YouTube.dataSyncId = null

@@ -3,9 +3,13 @@ package com.frito.music.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import com.music.innertube.models.ArtistItem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -17,12 +21,17 @@ object FavoriteArtistsManager {
     private const val PREFS_NAME = "frito_favorite_artists"
     private const val KEY_ARTISTS = "saved_favorite_artists"
 
+    @Volatile
     private var prefs: SharedPreferences? = null
+    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val lock = Any()
 
     private val _favoriteArtists = MutableStateFlow<List<ArtistItem>>(emptyList())
     val favoriteArtists: StateFlow<List<ArtistItem>> = _favoriteArtists.asStateFlow()
 
+    @Synchronized
     fun init(context: Context) {
+        if (prefs != null) return
         prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         loadFavorites()
     }
@@ -36,7 +45,7 @@ object FavoriteArtistsManager {
                 val obj = jsonArray.getJSONObject(i)
                 val id = obj.optString("id")
                 val title = obj.optString("title")
-                val thumbnail = if (obj.has("thumbnail")) obj.getString("thumbnail") else null
+                val thumbnail = obj.optString("thumbnail", "").takeIf { it.isNotBlank() && it != "null" }
                 if (id.isNotBlank()) {
                     list.add(
                         ArtistItem(
@@ -49,25 +58,30 @@ object FavoriteArtistsManager {
                     )
                 }
             }
-            _favoriteArtists.value = list
+            synchronized(lock) {
+                _favoriteArtists.value = list
+            }
         } catch (e: Exception) {
             e.printStackTrace()
         }
     }
 
-    private fun saveFavorites() {
-        try {
-            val jsonArray = JSONArray()
-            _favoriteArtists.value.forEach { artist ->
-                val obj = JSONObject()
-                obj.put("id", artist.id)
-                obj.put("title", artist.title)
-                artist.thumbnail?.let { obj.put("thumbnail", it) }
-                jsonArray.put(obj)
+    private fun saveFavorites(snapshot: List<ArtistItem>) {
+        val sp = prefs ?: return
+        saveScope.launch {
+            try {
+                val jsonArray = JSONArray()
+                snapshot.forEach { artist ->
+                    val obj = JSONObject()
+                    obj.put("id", artist.id)
+                    obj.put("title", artist.title)
+                    artist.thumbnail?.let { obj.put("thumbnail", it) }
+                    jsonArray.put(obj)
+                }
+                sp.edit().putString(KEY_ARTISTS, jsonArray.toString()).apply()
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
-            prefs?.edit()?.putString(KEY_ARTISTS, jsonArray.toString())?.apply()
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
     }
 
@@ -78,23 +92,33 @@ object FavoriteArtistsManager {
 
     fun toggleFavorite(artist: ArtistItem) {
         if (artist.id.isBlank()) return
-        val current = _favoriteArtists.value.toMutableList()
-        val index = current.indexOfFirst { it.id == artist.id }
-        if (index >= 0) {
-            current.removeAt(index)
-        } else {
-            current.add(0, artist)
+        val snapshot = synchronized(lock) {
+            val current = _favoriteArtists.value.toMutableList()
+            val index = current.indexOfFirst { it.id == artist.id }
+            if (index >= 0) {
+                current.removeAt(index)
+            } else {
+                current.add(0, artist)
+            }
+            val next = current.toList()
+            _favoriteArtists.value = next
+            next
         }
-        _favoriteArtists.value = current
-        saveFavorites()
+        saveFavorites(snapshot)
     }
 
     fun removeFavorite(artistId: String) {
         if (artistId.isBlank()) return
-        val current = _favoriteArtists.value.toMutableList()
-        if (current.removeAll { it.id == artistId }) {
-            _favoriteArtists.value = current
-            saveFavorites()
+        val snapshot = synchronized(lock) {
+            val current = _favoriteArtists.value.toMutableList()
+            if (current.removeAll { it.id == artistId }) {
+                val next = current.toList()
+                _favoriteArtists.value = next
+                next
+            } else null
+        }
+        if (snapshot != null) {
+            saveFavorites(snapshot)
         }
     }
 }

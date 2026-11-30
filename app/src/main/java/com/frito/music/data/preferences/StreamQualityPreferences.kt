@@ -102,8 +102,8 @@ object StreamQualityPreferences {
         return when (codec) {
             AudioCodecPreference.OPUS -> when (quality) {
                 StreamQuality.HIGH -> "~160 kbps • Itag 251 • Máxima fidelidad de audio Opus"
-                StreamQuality.NORMAL -> "~128 kbps • Itag 250 • Balance perfecto de compresión"
-                StreamQuality.LOW -> "~50-70 kbps • Itag 249 • Ahorro extremo de datos móviles"
+                StreamQuality.NORMAL -> "~70 kbps • Itag 250 • Balance óptimo de sonido y datos"
+                StreamQuality.LOW -> "~50 kbps • Itag 249 • Ahorro extremo de datos móviles"
             }
             AudioCodecPreference.AAC -> when (quality) {
                 StreamQuality.HIGH -> "~128-256 kbps • Itag 140/141 • Audio puro directo para Bluetooth"
@@ -122,8 +122,8 @@ object StreamQualityPreferences {
         return when (codec) {
             AudioCodecPreference.OPUS -> when (quality) {
                 StreamQuality.HIGH -> "~160 kbps"
-                StreamQuality.NORMAL -> "~128 kbps"
-                StreamQuality.LOW -> "~50-70 kbps"
+                StreamQuality.NORMAL -> "~70 kbps"
+                StreamQuality.LOW -> "~50 kbps"
             }
             AudioCodecPreference.AAC -> when (quality) {
                 StreamQuality.HIGH -> "~128-256 kbps"

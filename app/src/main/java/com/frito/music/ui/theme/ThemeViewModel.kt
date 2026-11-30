@@ -2,10 +2,15 @@ package com.frito.music.ui.theme
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
-import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Calendar
 
 class ThemeViewModel(application: Application) : AndroidViewModel(application) {
@@ -41,6 +46,43 @@ class ThemeViewModel(application: Application) : AndroidViewModel(application) {
     fun setBackgroundImage(uri: String?) {
         _backgroundImageUri.value = uri
         prefs.edit().putString("background_image_uri", uri).apply()
+        if (uri == null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    File(getApplication<Application>().filesDir, "custom_wallpaper.jpg").delete()
+                }
+            }
+        }
+    }
+
+    fun persistBackgroundImage(sourceUri: Uri) {
+        viewModelScope.launch {
+            val persistedUri = withContext(Dispatchers.IO) {
+                runCatching {
+                    val app = getApplication<Application>()
+                    val destFile = File(app.filesDir, "custom_wallpaper.jpg")
+                    val tempFile = File(app.filesDir, "custom_wallpaper.jpg.tmp")
+                    app.contentResolver.openInputStream(sourceUri)?.use { input ->
+                        tempFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    } ?: return@runCatching null
+                    if (destFile.exists()) destFile.delete()
+                    if (!tempFile.renameTo(destFile)) {
+                        tempFile.copyTo(destFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                    "${Uri.fromFile(destFile)}?t=${System.currentTimeMillis()}"
+                }.getOrNull()
+            }
+            if (persistedUri != null) {
+                setBackgroundImage(persistedUri)
+            }
+        }
+    }
+
+    fun updateBackgroundBlurPreview(blur: Float) {
+        _backgroundBlur.value = blur
     }
 
     fun setBackgroundBlur(blur: Float) {

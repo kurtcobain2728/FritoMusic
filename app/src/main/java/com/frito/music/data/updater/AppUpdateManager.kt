@@ -5,18 +5,20 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.Settings
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.frito.music.data.network.yt.PlaybackHttpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 data class UpdateInfo(
     val isUpdateAvailable: Boolean,
@@ -36,6 +38,12 @@ object AppUpdateManager {
     private const val GITHUB_REPO = "FritoMusic"
     private const val API_LATEST = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
     private const val API_ALL_RELEASES = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases"
+    private val ALLOWED_APK_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com"
+    )
 
     fun getAppVersion(context: Context): String {
         return try {
@@ -74,6 +82,13 @@ object AppUpdateManager {
         return false
     }
 
+    fun isAllowedDownloadUrl(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        if (parsed.scheme != "https") return false
+        val host = parsed.host.lowercase(Locale.US)
+        return ALLOWED_APK_HOSTS.any { allowed -> host == allowed || host.endsWith(".$allowed") }
+    }
+
     suspend fun checkUpdate(context: Context): Result<UpdateInfo> = withContext(Dispatchers.IO) {
         val currentVersion = getAppVersion(context)
         val client = PlaybackHttpClient.client
@@ -85,31 +100,52 @@ object AppUpdateManager {
             .build()
 
         try {
-            val response = client.newCall(request).execute()
-            val jsonString = response.body.string()
-
             var releaseObj: JSONObject? = null
-            if (response.isSuccessful && jsonString.isNotBlank()) {
-                releaseObj = JSONObject(jsonString)
-            } else if (response.code == 404) {
-                // Fallback: intentar listar los releases por si latest no está indexado
-                val listRequest = Request.Builder()
-                    .url(API_ALL_RELEASES)
-                    .header("Accept", "application/vnd.github.v3+json")
-                    .header("User-Agent", "FritoMusic-Android-App")
-                    .build()
-                val listResp = client.newCall(listRequest).execute()
-                val listJson = listResp.body.string()
-                if (listResp.isSuccessful && listJson.isNotBlank()) {
-                    val arr = JSONArray(listJson)
-                    if (arr.length() > 0) {
-                        releaseObj = arr.getJSONObject(0)
+            var noReleasesPublished = false
+
+            client.newCall(request).execute().use { response ->
+                val jsonString = response.body.string()
+                if (response.isSuccessful && jsonString.isNotBlank()) {
+                    releaseObj = JSONObject(jsonString)
+                } else if (response.code == 404) {
+                    val listRequest = Request.Builder()
+                        .url(API_ALL_RELEASES)
+                        .header("Accept", "application/vnd.github.v3+json")
+                        .header("User-Agent", "FritoMusic-Android-App")
+                        .build()
+                    client.newCall(listRequest).execute().use { listResp ->
+                        if (!listResp.isSuccessful) {
+                            return@withContext Result.failure(
+                                Exception("Error de GitHub HTTP ${listResp.code}")
+                            )
+                        }
+                        val listJson = listResp.body.string()
+                        if (listJson.isNotBlank()) {
+                            val arr = JSONArray(listJson)
+                            for (i in 0 until arr.length()) {
+                                val candidate = arr.getJSONObject(i)
+                                if (!candidate.optBoolean("draft", false) &&
+                                    !candidate.optBoolean("prerelease", false)
+                                ) {
+                                    releaseObj = candidate
+                                    break
+                                }
+                            }
+                            if (releaseObj == null) {
+                                noReleasesPublished = true
+                            }
+                        } else {
+                            noReleasesPublished = true
+                        }
                     }
+                } else {
+                    return@withContext Result.failure(
+                        Exception("Error al consultar GitHub (HTTP ${response.code})")
+                    )
                 }
             }
 
-            if (releaseObj == null) {
-                // No hay releases creados en el repositorio aún
+            if (releaseObj == null && noReleasesPublished) {
                 return@withContext Result.success(
                     UpdateInfo(
                         isUpdateAvailable = false,
@@ -125,13 +161,16 @@ object AppUpdateManager {
                 )
             }
 
-            val tagName = releaseObj.optString("tag_name", "").trim()
-            val cleanTagName = tagName.removePrefix("v").removePrefix("V")
-            val releaseName = releaseObj.optString("name", tagName)
-            val releaseNotes = releaseObj.optString("body", "Sin notas de versión disponibles.")
+            val release = releaseObj ?: return@withContext Result.failure(
+                Exception("Respuesta vacía de GitHub")
+            )
 
-            // Buscar el APK dentro de los assets
-            val assets = releaseObj.optJSONArray("assets")
+            val tagName = release.optString("tag_name", "").trim()
+            val cleanTagName = tagName.removePrefix("v").removePrefix("V")
+            val releaseName = release.optString("name", tagName)
+            val releaseNotes = release.optString("body", "Sin notas de versión disponibles.")
+
+            val assets = release.optJSONArray("assets")
             var apkUrl: String? = null
             var apkName: String? = null
             var apkSize = 0L
@@ -141,9 +180,11 @@ object AppUpdateManager {
                     val asset = assets.getJSONObject(i)
                     val name = asset.optString("name", "")
                     val url = asset.optString("browser_download_url", "")
-                    if (name.endsWith(".apk", ignoreCase = true) || url.endsWith(".apk", ignoreCase = true)) {
+                    if ((name.endsWith(".apk", ignoreCase = true) || url.endsWith(".apk", ignoreCase = true)) &&
+                        isAllowedDownloadUrl(url)
+                    ) {
                         apkUrl = url
-                        apkName = name
+                        apkName = File(name).name.ifBlank { "FritoMusic-v$cleanTagName.apk" }
                         apkSize = asset.optLong("size", 0L)
                         break
                     }
@@ -166,6 +207,8 @@ object AppUpdateManager {
                     apkSizeBytes = apkSize
                 )
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             android.util.Log.e("AppUpdateManager", "Error al verificar actualización", e)
             Result.failure(e)
@@ -178,55 +221,65 @@ object AppUpdateManager {
         targetFileName: String,
         onProgress: (progress: Float, downloadedBytes: Long, totalBytes: Long) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        val client = PlaybackHttpClient.client
+        if (!isAllowedDownloadUrl(downloadUrl)) {
+            return@withContext Result.failure(SecurityException("URL de actualización no permitida"))
+        }
 
+        val client = PlaybackHttpClient.client
         val request = Request.Builder()
             .url(downloadUrl)
             .header("User-Agent", "FritoMusic-Android-App")
             .build()
 
+        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val outputFile = File(updatesDir, "fritomusic-update.apk")
+        if (outputFile.exists()) {
+            outputFile.delete()
+        }
+
         try {
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(Exception("HTTP error ${response.code} al descargar APK"))
-            }
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(Exception("HTTP error ${response.code} al descargar APK"))
+                }
 
-            val body = response.body
-            val totalBytes = body.contentLength()
+                val body = response.body
+                val totalBytes = body.contentLength()
 
-            // Guardar en la carpeta de Descargas pública de Android
-            val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val destinationDir = if (publicDownloads.exists() || publicDownloads.mkdirs()) {
-                publicDownloads
-            } else {
-                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir
-            }
+                body.byteStream().use { input ->
+                    FileOutputStream(outputFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var bytesRead: Int
+                        var totalRead = 0L
+                        var lastProgressDispatchMs = 0L
 
-            val outputFile = File(destinationDir, targetFileName)
-            if (outputFile.exists()) {
-                outputFile.delete()
-            }
-
-            body.byteStream().use { input ->
-                FileOutputStream(outputFile).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    var bytesRead: Int
-                    var totalRead = 0L
-
-                    while (input.read(buffer).also { bytesRead = it } != -1) {
-                        output.write(buffer, 0, bytesRead)
-                        totalRead += bytesRead
-                        val progress = if (totalBytes > 0) totalRead.toFloat() / totalBytes else 0f
+                        while (input.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                            totalRead += bytesRead
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressDispatchMs >= 100L) {
+                                lastProgressDispatchMs = now
+                                val progress = if (totalBytes > 0) totalRead.toFloat() / totalBytes else 0f
+                                withContext(Dispatchers.Main) {
+                                    onProgress(progress, totalRead, totalBytes)
+                                }
+                            }
+                        }
+                        output.flush()
+                        val finalProgress = if (totalBytes > 0) 1f else 0f
                         withContext(Dispatchers.Main) {
-                            onProgress(progress, totalRead, totalBytes)
+                            onProgress(finalProgress, totalRead, totalBytes)
                         }
                     }
-                    output.flush()
                 }
             }
 
             Result.success(outputFile)
+        } catch (e: CancellationException) {
+            outputFile.delete()
+            throw e
         } catch (e: Exception) {
+            outputFile.delete()
             android.util.Log.e("AppUpdateManager", "Error descargando APK", e)
             Result.failure(e)
         }
@@ -238,7 +291,29 @@ object AppUpdateManager {
             return
         }
 
-        // Permiso de instalación de fuentes desconocidas en Android 8.0+
+        // Verificar que el APK corresponde a este mismo applicationId antes de invocar el instalador
+        val archiveInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            }
+        }.getOrNull()
+
+        if (archiveInfo == null || archiveInfo.packageName != context.packageName) {
+            apkFile.delete()
+            Toast.makeText(
+                context,
+                "El paquete APK descargado no es válido para esta aplicación",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (!context.packageManager.canRequestPackageInstalls()) {
                 try {
@@ -281,6 +356,6 @@ object AppUpdateManager {
     fun formatFileSize(bytes: Long): String {
         if (bytes <= 0) return ""
         val mb = bytes.toDouble() / (1024 * 1024)
-        return "%.1f MB".format(mb)
+        return String.format(Locale.US, "%.1f MB", mb)
     }
 }

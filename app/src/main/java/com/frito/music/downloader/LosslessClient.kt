@@ -2,6 +2,7 @@ package com.frito.music.downloader
 
 import android.content.Context
 import android.util.Log
+import com.frito.music.data.preferences.SecurePrefsHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -46,26 +47,25 @@ object LosslessClient {
     private val QUALITY_FORMATS = intArrayOf(27, 7, 6) // 27 = HiRes 192kHz, 7 = HiRes 96kHz, 6 = CD FLAC
 
     fun isConfigured(context: Context): Boolean {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val appId = prefs.getString("app_id", "") ?: ""
-        val appSecret = prefs.getString("app_secret", "") ?: ""
-        val userToken = prefs.getString("user_token", "") ?: ""
+        val appSecret = SecurePrefsHelper.getSecret(prefs, "app_secret") ?: ""
+        val userToken = SecurePrefsHelper.getSecret(prefs, "user_token") ?: ""
         return appId.isNotBlank() && appSecret.isNotBlank() && userToken.isNotBlank()
     }
 
     fun setCredentials(context: Context, appId: String, appSecret: String, userToken: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putString("app_id", appId)
-            .putString("app_secret", appSecret)
-            .putString("user_token", userToken)
-            .apply()
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString("app_id", appId).apply()
+        SecurePrefsHelper.putSecret(prefs, "app_secret", appSecret)
+        SecurePrefsHelper.putSecret(prefs, "user_token", userToken)
     }
 
     private fun getCredentials(context: Context): Triple<String, String, String> {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val appId = prefs.getString("app_id", "") ?: ""
-        val appSecret = prefs.getString("app_secret", "") ?: ""
-        val userToken = prefs.getString("user_token", "") ?: ""
+        val appSecret = SecurePrefsHelper.getSecret(prefs, "app_secret") ?: ""
+        val userToken = SecurePrefsHelper.getSecret(prefs, "user_token") ?: ""
         return Triple(appId, appSecret, userToken)
     }
 
@@ -126,10 +126,11 @@ object LosslessClient {
         appId: String,
         userToken: String
     ): List<QobuzCandidate> {
+        var conn: HttpURLConnection? = null
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val url = URL("$DEFAULT_BASE_URL/track/search?query=$encoded&limit=10")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 4000
                 readTimeout = 7000
@@ -153,9 +154,9 @@ object LosslessClient {
                 val artistName = performer?.optString("name", "") ?: ""
                 val albumObj = item.optJSONObject("album")
                 val imageObj = albumObj?.optJSONObject("image")
-                val artUrl = imageObj?.optString("large")
-                    ?: imageObj?.optString("thumbnail")
-                    ?: albumObj?.optString("cover")
+                val artUrl = imageObj?.optString("large")?.takeIf { it.isNotBlank() }
+                    ?: imageObj?.optString("thumbnail")?.takeIf { it.isNotBlank() }
+                    ?: albumObj?.optString("cover")?.takeIf { it.isNotBlank() }
 
                 list.add(
                     QobuzCandidate(
@@ -173,6 +174,8 @@ object LosslessClient {
         } catch (e: Exception) {
             Log.w(TAG, "Error buscando en Qobuz: ${e.message}")
             emptyList()
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -196,6 +199,7 @@ object LosslessClient {
         appSecret: String,
         userToken: String
     ): ResolvedLosslessFile? {
+        var conn: HttpURLConnection? = null
         return try {
             val timestamp = (System.currentTimeMillis() / 1000L).toString()
             val intent = "stream"
@@ -205,7 +209,7 @@ object LosslessClient {
             val sig = md5.digest(sigPayload.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
             val urlString = "$DEFAULT_BASE_URL/track/getFileUrl?format_id=$formatId&intent=$intent&track_id=$trackId&request_ts=$timestamp&request_sig=$sig"
-            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 4000
                 readTimeout = 7000
@@ -223,8 +227,9 @@ object LosslessClient {
             val isSample = root.optBoolean("sample", false)
             if (isSample) return null
 
-            val streamUrl = root.optString("url", "")
-            if (streamUrl.isBlank() || !streamUrl.startsWith("http") || streamUrl.contains("sample", ignoreCase = true)) {
+            val rawUrl = root.optString("url", "")
+            val streamUrl = if (rawUrl.startsWith("http://")) "https://" + rawUrl.removePrefix("http://") else rawUrl
+            if (streamUrl.isBlank() || !streamUrl.startsWith("https://") || streamUrl.contains("sample", ignoreCase = true)) {
                 return null
             }
 
@@ -249,6 +254,8 @@ object LosslessClient {
         } catch (e: Exception) {
             Log.w(TAG, "Error resolviendo stream URL para track $trackId formato $formatId: ${e.message}")
             null
+        } finally {
+            conn?.disconnect()
         }
     }
 

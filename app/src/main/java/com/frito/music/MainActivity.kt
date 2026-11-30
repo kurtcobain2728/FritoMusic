@@ -1,19 +1,14 @@
 package com.frito.music
 
-import android.accounts.AccountManager
-import android.app.Activity
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -26,7 +21,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,9 +32,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.ui.platform.LocalLayoutDirection
-import com.frito.music.utils.FastBlurTransformation
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -50,22 +41,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
-import com.frito.music.data.models.Playlist
 import com.frito.music.ui.components.BottomNavBar
 import com.frito.music.ui.components.HomeSelectionBottomBar
 import com.frito.music.ui.components.MiniPlayer
 import com.frito.music.ui.screens.*
+import com.frito.music.ui.theme.AppAnimations
 import com.frito.music.ui.theme.FritoMusicTheme
+import com.frito.music.ui.theme.LocalAppColors
+import com.frito.music.ui.theme.ThemeViewModel
 import com.frito.music.ui.viewmodels.HomeViewModel
+import com.frito.music.ui.viewmodels.OnlineLibraryViewModel
 import com.frito.music.ui.viewmodels.PlayerViewModel
 import com.frito.music.ui.viewmodels.StreamViewModel
-import com.frito.music.ui.viewmodels.OnlineLibraryViewModel
-import com.frito.music.ui.theme.ThemeViewModel
-import com.frito.music.ui.theme.LocalAppColors
-import com.frito.music.ui.theme.AppAnimations
+import com.frito.music.utils.FastBlurTransformation
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 
 data class StreamNavEntry(
     val screen: String,
@@ -85,6 +79,7 @@ class MainActivity : ComponentActivity() {
         val sc = intent.getStringExtra("shortcut")
         if (!sc.isNullOrBlank()) {
             pendingShortcut?.invoke(sc)
+            intent.removeExtra("shortcut")
         }
     }
 
@@ -95,16 +90,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("FritoMusicPrefs", android.content.Context.MODE_PRIVATE)
         val hasCompletedOnboardingInitial = prefs.getBoolean("has_completed_onboarding", false)
-
-        // Initialize YouTube Login Manager and load saved session
-        com.frito.music.data.repository.YouTubeLoginManager.init(this)
-        com.frito.music.data.repository.YouTubeLoginManager.loadLoginToYouTube()
-        com.frito.music.data.repository.FavoriteArtistsManager.init(this)
-        com.frito.music.data.repository.SubscriptionsManager.init(this)
-        com.frito.music.data.repository.StreamHistoryManager.init(this)
-        com.frito.music.data.repository.HiddenItemsManager.init(this)
-        com.frito.music.data.repository.CustomNamesManager.init(this)
-        com.frito.music.data.repository.RecapManager.init(this)
 
         setContent {
             var showOnboarding by remember { mutableStateOf(!hasCompletedOnboardingInitial) }
@@ -139,17 +124,21 @@ class MainActivity : ComponentActivity() {
                     var currentTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("inicio") }
                     var currentSubScreen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
                     var showPlayerScreen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-                    var selectedPlaylist by remember { mutableStateOf<Playlist?>(null) } // no parcelable: se pierde con rotación (aceptable)
+                    var selectedPlaylistId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
                     var selectedStreamArtistId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
                     var selectedStreamArtistName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
                     var selectedStreamAlbumId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
                     var selectedStreamPlaylistId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
                     var playlistsInitialTab by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(0) }
                     var isNavigatingBack by remember { mutableStateOf(false) }
+                    var showYouTubeLogin by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                    var pendingShuffle by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
                     // Gestión de accesos rápidos desde el launcher (App Shortcuts)
                     LaunchedEffect(Unit) {
                         pendingShortcut = { sc ->
+                            showYouTubeLogin = false
+                            showPlayerScreen = false
                             when (sc) {
                                 "search" -> {
                                     currentTab = "stream"
@@ -169,6 +158,8 @@ class MainActivity : ComponentActivity() {
                                     val audios = homeViewModel.allAudios.value
                                     if (audios.isNotEmpty()) {
                                         playerViewModel.playAudios(audios.shuffled(), 0)
+                                    } else {
+                                        pendingShuffle = true
                                     }
                                 }
                             }
@@ -176,13 +167,29 @@ class MainActivity : ComponentActivity() {
                         val initialSc = intent?.getStringExtra("shortcut")
                         if (!initialSc.isNullOrBlank()) {
                             pendingShortcut?.invoke(initialSc)
+                            intent?.removeExtra("shortcut")
+                        }
+                    }
+
+                    // Completar reproducción aleatoria en arranque frío una vez MediaScanner termina
+                    LaunchedEffect(pendingShuffle) {
+                        if (pendingShuffle) {
+                            val audios = homeViewModel.allAudios.filter { it.isNotEmpty() }.first()
+                            playerViewModel.playAudios(audios.shuffled(), 0)
+                            pendingShuffle = false
                         }
                     }
 
                     val streamNavStack = androidx.compose.runtime.saveable.rememberSaveable(
                         saver = androidx.compose.runtime.saveable.listSaver(
                             save = { list ->
-                                list.map { "${it.screen}|${it.artistId.orEmpty()}|${it.albumId.orEmpty()}|${it.playlistId.orEmpty()}|${it.artistName.orEmpty()}" }
+                                list.map {
+                                    "${Uri.encode(it.screen)}|" +
+                                        "${Uri.encode(it.artistId.orEmpty())}|" +
+                                        "${Uri.encode(it.albumId.orEmpty())}|" +
+                                        "${Uri.encode(it.playlistId.orEmpty())}|" +
+                                        Uri.encode(it.artistName.orEmpty())
+                                }
                             },
                             restore = { savedList ->
                                 val list = mutableStateListOf<StreamNavEntry>()
@@ -190,11 +197,11 @@ class MainActivity : ComponentActivity() {
                                     val parts = str.split("|")
                                     list.add(
                                         StreamNavEntry(
-                                            screen = parts.getOrElse(0) { "" },
-                                            artistId = parts.getOrNull(1)?.ifEmpty { null },
-                                            albumId = parts.getOrNull(2)?.ifEmpty { null },
-                                            playlistId = parts.getOrNull(3)?.ifEmpty { null },
-                                            artistName = parts.getOrNull(4)?.ifEmpty { null }
+                                            screen = Uri.decode(parts.getOrElse(0) { "" }),
+                                            artistId = Uri.decode(parts.getOrNull(1).orEmpty()).ifEmpty { null },
+                                            albumId = Uri.decode(parts.getOrNull(2).orEmpty()).ifEmpty { null },
+                                            playlistId = Uri.decode(parts.getOrNull(3).orEmpty()).ifEmpty { null },
+                                            artistName = Uri.decode(parts.getOrNull(4).orEmpty()).ifEmpty { null }
                                         )
                                     )
                                 }
@@ -248,10 +255,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    var showYouTubeLogin by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-
-                    val favorites by playerViewModel.favorites.collectAsState(initial = emptySet())
-                    val playlists by playerViewModel.playlists.collectAsState(initial = emptyList())
                     val currentAudio by playerViewModel.currentAudio.collectAsState()
                     val isHomeSelectionMode by homeViewModel.isSelectionMode.collectAsState()
                     val selectedFolders by homeViewModel.selectedFolderPaths.collectAsState()
@@ -291,9 +294,14 @@ class MainActivity : ComponentActivity() {
                 androidx.activity.compose.BackHandler(enabled = true) {
                     if (showPlayerScreen) {
                         showPlayerScreen = false
+                    } else if (showYouTubeLogin) {
+                        showYouTubeLogin = false
+                    } else if (currentSubScreen == null && currentTab == "inicio" && isHomeSelectionMode) {
+                        homeViewModel.exitSelectionMode()
                     } else if (currentSubScreen == "playlist_detail") {
                         isNavigatingBack = true
                         currentSubScreen = "listas"
+                        selectedPlaylistId = null
                     } else if (currentSubScreen?.startsWith("stream_") == true) {
                         if (!popStreamScreen()) {
                             currentSubScreen = null
@@ -302,8 +310,6 @@ class MainActivity : ComponentActivity() {
                         isNavigatingBack = true
                         currentSubScreen = "listas"
                         selectedStreamPlaylistId = null
-                    } else if (showYouTubeLogin) {
-                        showYouTubeLogin = false
                     } else if (currentSubScreen != null) {
                         isNavigatingBack = true
                         currentSubScreen = null
@@ -439,6 +445,9 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onDeleteSelected = {
                                             homeViewModel.requestDeleteMultiple()
+                                        },
+                                        onRenameSelected = {
+                                            homeViewModel.requestRenameSelected()
                                         }
                                     )
                                 }
@@ -518,7 +527,10 @@ class MainActivity : ComponentActivity() {
                                             playerViewModel = playerViewModel,
                                             onlineLibraryViewModel = onlineLibraryViewModel,
                                             streamViewModel = streamViewModel,
-                                            onBack = { currentSubScreen = null }
+                                            onBack = {
+                                                isNavigatingBack = true
+                                                currentSubScreen = null
+                                            }
                                         )
                                         "listas" -> PlaylistsScreen(
                                             playerViewModel = playerViewModel,
@@ -529,11 +541,12 @@ class MainActivity : ComponentActivity() {
                                                 currentSubScreen = "online_playlist_detail"
                                             },
                                             onBack = {
+                                                isNavigatingBack = true
                                                 playlistsInitialTab = 0
                                                 currentSubScreen = null
                                             },
                                             onPlaylistClick = { playlist ->
-                                                selectedPlaylist = playlist
+                                                selectedPlaylistId = playlist.id
                                                 currentSubScreen = "playlist_detail"
                                             },
                                             onNavigateToLogin = {
@@ -541,27 +554,38 @@ class MainActivity : ComponentActivity() {
                                             }
                                         )
                                         "playlist_detail" -> {
-                                            selectedPlaylist?.let { playlist ->
+                                            val playlists by playerViewModel.playlists.collectAsState(initial = emptyList())
+                                            val playlist = playlists.find { it.id == selectedPlaylistId }
+                                            if (playlist != null) {
                                                 PlaylistDetailScreen(
                                                     playlist = playlist,
                                                     homeViewModel = homeViewModel,
                                                     playerViewModel = playerViewModel,
                                                     onBack = {
+                                                        isNavigatingBack = true
                                                         currentSubScreen = "listas"
-                                                        selectedPlaylist = null
+                                                        selectedPlaylistId = null
                                                     }
                                                 )
+                                            } else {
+                                                LaunchedEffect(selectedPlaylistId, playlists) {
+                                                    if (selectedPlaylistId == null || playlists.isNotEmpty()) {
+                                                        isNavigatingBack = true
+                                                        currentSubScreen = "listas"
+                                                        selectedPlaylistId = null
+                                                    }
+                                                }
                                             }
                                         }
-                                        "ecualizador" -> EqualizerScreen(playerViewModel = playerViewModel, onBack = { currentSubScreen = null })
-                                        "apariencia" -> AppearanceScreen(themeViewModel = themeViewModel, onBack = { currentSubScreen = null })
-                                        "donaciones" -> DonationsScreen(onBack = { currentSubScreen = null })
-                                        "gestor_descargas" -> DownloadsManagerScreen(onBack = { currentSubScreen = null })
-                                        "ocultos" -> HiddenItemsScreen(homeViewModel = homeViewModel, onBack = { currentSubScreen = null })
-                                        "recap" -> RecapScreen(onBack = { currentSubScreen = null })
-                                        "calidades" -> StreamQualityScreen(playerViewModel = playerViewModel, onBack = { currentSubScreen = null })
-                                        "crossfade" -> CrossfadeSettingsScreen(onBack = { currentSubScreen = null })
-                                        "almacenamiento" -> StorageCacheScreen(onBack = { currentSubScreen = null })
+                                        "ecualizador" -> EqualizerScreen(playerViewModel = playerViewModel, onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "apariencia" -> AppearanceScreen(themeViewModel = themeViewModel, onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "donaciones" -> DonationsScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "gestor_descargas" -> DownloadsManagerScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "ocultos" -> HiddenItemsScreen(homeViewModel = homeViewModel, onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "recap" -> RecapScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "calidades" -> StreamQualityScreen(playerViewModel = playerViewModel, onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "crossfade" -> CrossfadeSettingsScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "almacenamiento" -> StorageCacheScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
                                         "playlist_migrate" -> PlaylistMigrateScreen(
                                             onlineLibraryViewModel = onlineLibraryViewModel,
                                             streamViewModel = streamViewModel,
@@ -571,7 +595,10 @@ class MainActivity : ComponentActivity() {
                                                 playlistsInitialTab = 1
                                                 currentSubScreen = "listas"
                                             },
-                                            onBack = { currentSubScreen = null }
+                                            onBack = {
+                                                isNavigatingBack = true
+                                                currentSubScreen = null
+                                            }
                                         )
                                         "stream_artist_detail" -> {
                                             selectedStreamArtistId?.let { id ->
@@ -614,6 +641,9 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onLoginClick = {
                                                     showYouTubeLogin = true
+                                                },
+                                                onBack = {
+                                                    popStreamScreen()
                                                 }
                                             )
                                         }
@@ -707,7 +737,7 @@ class MainActivity : ComponentActivity() {
                                     // (inicio→mas desliza a la izquierda, y viceversa)
                                     // + escala sutil de profundidad.
                                     val tabOrder = remember {
-                                        listOf("inicio", "biblioteca", "buscar", "stream", "mas")
+                                        listOf("inicio", "biblioteca", "stream", "buscar", "mas")
                                     }
                                     AnimatedContent(
                                         targetState = currentTab,
@@ -739,7 +769,7 @@ class MainActivity : ComponentActivity() {
                                         label = "TabAnimation"
                                     ) { tab ->
                                         when (tab) {
-                                            "inicio" -> HomeScreen(homeViewModel = homeViewModel, playerViewModel = playerViewModel, isPlayerOpen = showPlayerScreen || currentAudio != null)
+                                            "inicio" -> HomeScreen(homeViewModel = homeViewModel, playerViewModel = playerViewModel)
                                             "biblioteca" -> LibraryScreen(
                                                 homeViewModel = homeViewModel,
                                                 playerViewModel = playerViewModel
@@ -779,30 +809,33 @@ class MainActivity : ComponentActivity() {
                                                     pushStreamScreen(StreamNavEntry(screen = "stream_all_videos"))
                                                 }
                                             )
-                                            "mas" -> MoreScreen(
-                                                favoritesCount = favorites.size,
-                                                playlistsCount = playlists.size,
-                                                onNavigateToFavorites = { isNavigatingBack = false; currentSubScreen = "favoritos" },
-                                                onNavigateToPlaylists = { isNavigatingBack = false; currentSubScreen = "listas" },
-                                                onNavigateToMigrate = { isNavigatingBack = false; currentSubScreen = "playlist_migrate" },
-                                                onNavigateToEqualizer = { isNavigatingBack = false; currentSubScreen = "ecualizador" },
-                                                onNavigateToAppearance = { isNavigatingBack = false; currentSubScreen = "apariencia" },
-                                                onNavigateToDonations = { isNavigatingBack = false; currentSubScreen = "donaciones" },
-                                                onNavigateToDownloadsManager = { isNavigatingBack = false; currentSubScreen = "gestor_descargas" },
-                                                onNavigateToHidden = { isNavigatingBack = false; currentSubScreen = "ocultos" },
-                                                onNavigateToRecap = { isNavigatingBack = false; currentSubScreen = "recap" },
-                                                onNavigateToStreamQuality = { isNavigatingBack = false; currentSubScreen = "calidades" },
-                                                onNavigateToCrossfade = { isNavigatingBack = false; currentSubScreen = "crossfade" },
-                                                onNavigateToStorageCache = { isNavigatingBack = false; currentSubScreen = "almacenamiento" }
-                                            )
-                                            else -> HomeScreen(homeViewModel = homeViewModel, playerViewModel = playerViewModel, isPlayerOpen = showPlayerScreen || currentAudio != null)
+                                            "mas" -> {
+                                                val favorites by playerViewModel.favorites.collectAsState(initial = emptySet())
+                                                val playlists by playerViewModel.playlists.collectAsState(initial = emptyList())
+                                                MoreScreen(
+                                                    favoritesCount = favorites.size,
+                                                    playlistsCount = playlists.size,
+                                                    onNavigateToFavorites = { isNavigatingBack = false; currentSubScreen = "favoritos" },
+                                                    onNavigateToPlaylists = { isNavigatingBack = false; currentSubScreen = "listas" },
+                                                    onNavigateToMigrate = { isNavigatingBack = false; currentSubScreen = "playlist_migrate" },
+                                                    onNavigateToEqualizer = { isNavigatingBack = false; currentSubScreen = "ecualizador" },
+                                                    onNavigateToAppearance = { isNavigatingBack = false; currentSubScreen = "apariencia" },
+                                                    onNavigateToDonations = { isNavigatingBack = false; currentSubScreen = "donaciones" },
+                                                    onNavigateToDownloadsManager = { isNavigatingBack = false; currentSubScreen = "gestor_descargas" },
+                                                    onNavigateToHidden = { isNavigatingBack = false; currentSubScreen = "ocultos" },
+                                                    onNavigateToRecap = { isNavigatingBack = false; currentSubScreen = "recap" },
+                                                    onNavigateToStreamQuality = { isNavigatingBack = false; currentSubScreen = "calidades" },
+                                                    onNavigateToCrossfade = { isNavigatingBack = false; currentSubScreen = "crossfade" },
+                                                    onNavigateToStorageCache = { isNavigatingBack = false; currentSubScreen = "almacenamiento" }
+                                                )
+                                            }
+                                            else -> HomeScreen(homeViewModel = homeViewModel, playerViewModel = playerViewModel)
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                } // End if(showOnboarding) else
+                    } // End Scaffold
 
                     // Player Overlay — sube con animación fluida estilo Flutter y se oculta suavemente
                     AnimatedVisibility(
@@ -832,4 +865,5 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
 }

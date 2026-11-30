@@ -73,13 +73,16 @@ fun BottomNavBar(
     }
 
     val selectedIndex = navItems.indexOfFirst { it.id == currentTab }.coerceAtLeast(0)
-    var previousIndex by remember { mutableIntStateOf(selectedIndex) }
-
-    LaunchedEffect(selectedIndex) {
-        previousIndex = selectedIndex
+    val lastSelectedIndex = remember { mutableIntStateOf(selectedIndex) }
+    val movingForwardState = remember { mutableStateOf(true) }
+    val movingForward = if (selectedIndex != lastSelectedIndex.intValue) {
+        (selectedIndex > lastSelectedIndex.intValue).also { direction ->
+            movingForwardState.value = direction
+            lastSelectedIndex.intValue = selectedIndex
+        }
+    } else {
+        movingForwardState.value
     }
-
-    val movingForward = selectedIndex >= previousIndex
 
     // Contenedor flotante
     Box(
