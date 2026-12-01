@@ -3,7 +3,9 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <!-- Necesario para guardar descargas en Music/ en Android 8/9 (API 26-28, escritura
          directa a almacenamiento público en StorageUtils). En API 29+ se usa MediaStore. -->
@@ -54,6 +56,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- Apertura directa de paquetes de temas .fritotheme desde WhatsApp, Telegram o Archivos -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.fritotheme" />
+                <data android:pathPattern=".*\\..*\\.fritotheme" />
+            </intent-filter>
+
             <meta-data
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
@@ -72,6 +86,15 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/frito_widget_info" />
+        </receiver>
+
+        <!-- Receiver para el botón "Reintentar fallidos" en notificaciones de descarga -->
+        <receiver
+            android:name=".downloader.DownloadRetryReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.frito.music.ACTION_RETRY_FAILED_DOWNLOADS" />
+            </intent-filter>
         </receiver>
 
         <service

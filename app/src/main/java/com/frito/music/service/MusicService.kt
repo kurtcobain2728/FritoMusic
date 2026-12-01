@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -15,6 +16,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -30,16 +32,22 @@ import com.frito.music.audio.AudioEffectManagerProvider
 import com.frito.music.data.network.yt.PlaybackHttpClient
 import com.frito.music.data.network.yt.StreamClientUtils
 import com.frito.music.data.network.yt.YouTubeRepository
+import com.frito.music.data.preferences.AppBehaviorPreferences
 import com.frito.music.data.preferences.CrossfadePreferences
 import com.frito.music.data.preferences.StorageCacheManager
 import com.frito.music.downloader.OnlineQualityResolver
 import com.frito.music.widget.FritoMusicWidgetProvider
+import com.music.innertube.YouTube
+import com.music.innertube.models.WatchEndpoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -64,6 +72,39 @@ class MusicService : MediaSessionService() {
         const val LAZY_STREAM_SCHEME = "fritostream"
         @Volatile
         var isUiControllerAttached: Boolean = false
+        @Volatile
+        var isAppInForeground: Boolean = true
+
+        @Volatile
+        private var activeInstance: MusicService? = null
+
+        private val _sleepTimerRemainingMs = MutableStateFlow(0L)
+        val sleepTimerRemainingMs: StateFlow<Long> = _sleepTimerRemainingMs.asStateFlow()
+
+        private val _sleepStopAfterCurrent = MutableStateFlow(false)
+        val sleepStopAfterCurrent: StateFlow<Boolean> = _sleepStopAfterCurrent.asStateFlow()
+
+        fun startSleepTimer(minutes: Int) {
+            if (minutes <= 0) {
+                cancelSleepTimer()
+                return
+            }
+            _sleepStopAfterCurrent.value = false
+            _sleepTimerRemainingMs.value = minutes * 60_000L
+            activeInstance?.startSleepCountdown()
+        }
+
+        fun setSleepStopAfterCurrent() {
+            activeInstance?.cancelSleepTimerInternal(clearAfterCurrent = false)
+            _sleepTimerRemainingMs.value = 0L
+            _sleepStopAfterCurrent.value = true
+        }
+
+        fun cancelSleepTimer() {
+            activeInstance?.cancelSleepTimerInternal(clearAfterCurrent = true)
+            _sleepTimerRemainingMs.value = 0L
+            _sleepStopAfterCurrent.value = false
+        }
     }
 
     /**
@@ -196,6 +237,8 @@ class MusicService : MediaSessionService() {
 
         mediaSession = MediaSession.Builder(this, player).build()
 
+        activeInstance = this
+
         val eqManager = AudioEffectManagerProvider.getManager(this)
         player.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -206,9 +249,14 @@ class MusicService : MediaSessionService() {
                 updateWidget()
                 if (isPlaying) {
                     startCrossfadeMonitoring(player)
+                    startNextTrackPreloadMonitor(player)
+                    if (_sleepTimerRemainingMs.value > 0L && sleepTimerJob?.isActive != true) {
+                        startSleepCountdown()
+                    }
                 } else {
                     if (!player.playWhenReady && !isPerformingHandover) {
                         crossfadeJob?.cancel()
+                        preloadMonitorJob?.cancel()
                         cancelCrossfade(player)
                     }
                 }
@@ -221,15 +269,32 @@ class MusicService : MediaSessionService() {
                 }
             }
 
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED &&
+                    player.repeatMode == Player.REPEAT_MODE_OFF &&
+                    AppBehaviorPreferences.isAutoplayEnabled(this@MusicService)
+                ) {
+                    triggerAutoplayRadioIfEligible(player, resumeImmediately = true)
+                }
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                     serviceRecoveryAttempts.clear()
+                    preloadedNextMediaId = null
+                }
+                if (_sleepStopAfterCurrent.value && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    _sleepStopAfterCurrent.value = false
+                    player.pause()
+                    player.volume = 1f
                 }
                 updateWidget()
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (!isUiControllerAttached) {
+                // Recuperar autónomamente siempre que la app esté en segundo plano o pantalla apagada
+                // (no solo cuando se destruyó el controller): evita que se detenga en Doze al terminar una pista.
+                if (!isUiControllerAttached || !isAppInForeground) {
                     recoverDetachedStreamPlayback(player)
                 }
             }
@@ -249,16 +314,294 @@ class MusicService : MediaSessionService() {
         }
     }
 
-    // ── Motor de Crossfade real con superposición de audio (Dual-Player) ──
+    // ── Motor de Crossfade real, Precarga Inteligente, Autoplay Radio y Sleep Timer ──
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var crossfadeJob: Job? = null
     private var activeFadeJob: Job? = null
     private var serviceRecoveryJob: Job? = null
+    private var preloadMonitorJob: Job? = null
+    private var nextTrackCacheJob: Job? = null
+    private var autoplayJob: Job? = null
+    private var sleepTimerJob: Job? = null
     private val serviceRecoveryAttempts = mutableMapOf<String, Int>()
+    private var preloadedNextMediaId: String? = null
+    private var lastAutoplaySeedVideoId: String? = null
     private var fadePlayer: ExoPlayer? = null
     private var isCrossfading = false
     private var isPerformingHandover = false
     private var preloadedMediaId: String? = null
+
+    /**
+     * Precarga y pre-buffer inteligente de la siguiente pista (funciona incluso con Crossfade DESACTIVADO
+     * y con la pantalla bloqueada): cuando faltan ~25s, resuelve la URL del siguiente ítem si es perezoso
+     * y descarga los primeros 2 MB (o hasta 12 MB en Wi-Fi) al SimpleCache compartido.
+     */
+    private fun startNextTrackPreloadMonitor(player: ExoPlayer) {
+        preloadMonitorJob?.cancel()
+        preloadMonitorJob = serviceScope.launch {
+            while (isActive) {
+                if (!player.isPlaying) {
+                    delay(1_200L)
+                    continue
+                }
+                val duration = player.duration
+                val position = player.currentPosition
+                if (duration <= 0L || position < 0L) {
+                    delay(1_000L)
+                    continue
+                }
+                val remainingMs = duration - position
+                val triggerWindowMs = if (duration < 40_000L) duration / 2L else 25_000L
+
+                if (remainingMs in 1_000L..triggerWindowMs) {
+                    val nextIndex = player.nextMediaItemIndex
+                    if (nextIndex == C.INDEX_UNSET) {
+                        if (player.repeatMode == Player.REPEAT_MODE_OFF &&
+                            AppBehaviorPreferences.isAutoplayEnabled(this@MusicService)
+                        ) {
+                            triggerAutoplayRadioIfEligible(player, resumeImmediately = false)
+                        }
+                    } else if (nextIndex in 0 until player.mediaItemCount) {
+                        val nextItem = player.getMediaItemAt(nextIndex)
+                        if (preloadedNextMediaId != nextItem.mediaId) {
+                            preloadedNextMediaId = nextItem.mediaId
+                            launchNextTrackPrefetch(player, nextIndex, nextItem)
+                        }
+                    }
+                    delay(4_000L)
+                } else {
+                    val sleepMs = (remainingMs - triggerWindowMs).coerceIn(1_000L, 6_000L)
+                    delay(sleepMs)
+                }
+            }
+        }
+    }
+
+    private fun launchNextTrackPrefetch(player: ExoPlayer, nextIndex: Int, nextItem: MediaItem) {
+        val nextUri = nextItem.localConfiguration?.uri ?: return
+        val uriStr = nextUri.toString()
+        val isOnline = uriStr.startsWith("http://") ||
+            uriStr.startsWith("https://") ||
+            uriStr.startsWith("$LAZY_STREAM_SCHEME://")
+        if (!isOnline) return
+
+        val extras = nextItem.mediaMetadata.extras
+        val videoId = extras?.getString("videoId")
+            ?: nextItem.localConfiguration?.customCacheKey
+            ?: nextUri.host.takeIf { nextUri.scheme == LAZY_STREAM_SCHEME }
+            ?: return
+        if (videoId.isBlank()) return
+
+        val title = nextItem.mediaMetadata.title?.toString().orEmpty()
+        val artist = nextItem.mediaMetadata.artist?.toString().orEmpty()
+        val expectedMediaId = nextItem.mediaId
+
+        nextTrackCacheJob?.cancel()
+        nextTrackCacheJob = serviceScope.launch(Dispatchers.IO) {
+            val resolvedUrl = if (nextUri.scheme == LAZY_STREAM_SCHEME) {
+                withTimeoutOrNull(14_000L) {
+                    YouTubeRepository.getStreamUrl(videoId).getOrNull()
+                        ?: OnlineQualityResolver.resolveAlternativesOnly(this@MusicService, title, artist)?.streamUrl
+                }
+            } else {
+                uriStr
+            }
+
+            if (resolvedUrl.isNullOrBlank()) return@launch
+
+            // 1. Si era fritostream://, actualizar su MediaItem con la URL HTTPS real sin tocar la pista activa
+            if (nextUri.scheme == LAZY_STREAM_SCHEME) {
+                withContext(Dispatchers.Main) {
+                    if (nextIndex in 0 until player.mediaItemCount &&
+                        player.currentMediaItemIndex != nextIndex
+                    ) {
+                        val currentAtNext = player.getMediaItemAt(nextIndex)
+                        if (currentAtNext.mediaId == expectedMediaId) {
+                            val updatedExtras = android.os.Bundle(currentAtNext.mediaMetadata.extras ?: android.os.Bundle()).apply {
+                                putString("path", resolvedUrl)
+                                putString("videoId", videoId)
+                            }
+                            val updatedMeta = currentAtNext.mediaMetadata.buildUpon()
+                                .setExtras(updatedExtras)
+                                .build()
+                            player.replaceMediaItem(
+                                nextIndex,
+                                currentAtNext.buildUpon()
+                                    .setUri(Uri.parse(resolvedUrl))
+                                    .setMediaMetadata(updatedMeta)
+                                    .setCustomCacheKey(videoId)
+                                    .build()
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Pre-descargar bytes en SimpleCache usando CacheWriter (2 MB datos / hasta 12 MB en Wi-Fi)
+            val cacheInstance = cache ?: return@launch
+            runCatching {
+                val prefetchBytes = if (
+                    AppBehaviorPreferences.isOnWifi(this@MusicService) &&
+                    AppBehaviorPreferences.isPreloadFullTrackOnWifi(this@MusicService)
+                ) {
+                    12L * 1024L * 1024L
+                } else {
+                    2L * 1024L * 1024L
+                }
+                val parsedUri = Uri.parse(resolvedUrl)
+                val cacheKey = buildFormatSafeCacheKey(parsedUri, videoId)
+                val upstream = createUpstreamDataSourceFactory()
+                val cacheDataSource = CacheDataSource.Factory()
+                    .setCache(cacheInstance)
+                    .setUpstreamDataSourceFactory(upstream)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .createDataSourceForDownloading()
+
+                val rawSpec = DataSpec.Builder()
+                    .setUri(parsedUri)
+                    .setPosition(0L)
+                    .setLength(prefetchBytes)
+                    .setKey(cacheKey)
+                    .build()
+                val boundedSpec = StreamClientUtils.boundRemoteStreamLength(rawSpec)
+                CacheWriter(cacheDataSource, boundedSpec, null, null).cache()
+                Log.d("MusicService", "Pre-buffer anticipado listo para $title ($videoId)")
+            }.onFailure { e ->
+                Log.d("MusicService", "Pre-buffer omitido para $videoId: ${e.message}")
+            }
+        }
+    }
+
+    private fun buildFormatSafeCacheKey(uri: Uri, baseVideoId: String): String {
+        val url = uri.toString()
+        val itag = uri.getQueryParameter("itag")
+            ?: ITAG_PARAM_REGEX.find(url)?.groupValues?.get(1)
+        return when {
+            !itag.isNullOrBlank() -> "video_${baseVideoId}_itag_$itag"
+            !uri.host.isNullOrBlank() -> "video_${baseVideoId}_alt_${uri.host.hashCode()}"
+            else -> "video_$baseVideoId"
+        }
+    }
+
+    /**
+     * Autoplay / Radio continua nativa dentro de MusicService:
+     * Cuando termina una canción buscada suelta o la última pista de Stream, encola canciones
+     * relacionadas reales de YouTube Music incluso con la pantalla apagada.
+     */
+    private fun triggerAutoplayRadioIfEligible(player: ExoPlayer, resumeImmediately: Boolean) {
+        val currentItem = player.currentMediaItem ?: return
+        val currentUri = currentItem.localConfiguration?.uri?.toString().orEmpty()
+        val isOnline = currentUri.startsWith("http://") ||
+            currentUri.startsWith("https://") ||
+            currentUri.startsWith("$LAZY_STREAM_SCHEME://")
+        if (!isOnline) return
+
+        val videoId = currentItem.mediaMetadata.extras?.getString("videoId")
+            ?: currentItem.localConfiguration?.customCacheKey
+            ?: return
+        if (videoId.isBlank() || lastAutoplaySeedVideoId == videoId) return
+        if (autoplayJob?.isActive == true) return
+
+        lastAutoplaySeedVideoId = videoId
+        val existingVideoIds = buildSet {
+            for (i in 0 until player.mediaItemCount) {
+                val item = player.getMediaItemAt(i)
+                val vid = item.mediaMetadata.extras?.getString("videoId")
+                    ?: item.localConfiguration?.customCacheKey
+                if (!vid.isNullOrBlank()) add(vid)
+            }
+        }
+
+        autoplayJob = serviceScope.launch {
+            val relatedSongs = withContext(Dispatchers.IO) {
+                withTimeoutOrNull(12_000L) {
+                    YouTube.next(WatchEndpoint(videoId = videoId)).getOrNull()?.items
+                        ?.filter { it.id.isNotBlank() && it.id !in existingVideoIds }
+                        ?.distinctBy { it.id }
+                        ?.take(12)
+                        .orEmpty()
+                }.orEmpty()
+            }
+            if (relatedSongs.isEmpty()) return@launch
+
+            val baseCount = player.mediaItemCount
+            val newItems = relatedSongs.mapIndexed { idx, song ->
+                val artistStr = song.artists.joinToString(", ") { it.name }.ifBlank { "Stream" }
+                val albumStr = song.album?.name ?: "Radio FritoMusic"
+                val durationMs = (song.duration?.toLong() ?: 0L) * 1000L
+                val lazyUri = Uri.Builder()
+                    .scheme(LAZY_STREAM_SCHEME)
+                    .authority(song.id)
+                    .appendQueryParameter("t", song.title)
+                    .appendQueryParameter("a", artistStr)
+                    .build()
+                val extras = android.os.Bundle().apply {
+                    putString("path", lazyUri.toString())
+                    putString("album", albumStr)
+                    putString("videoId", song.id)
+                    putLong("durationMs", durationMs)
+                }
+                val meta = MediaMetadata.Builder()
+                    .setTitle(song.title)
+                    .setArtist(artistStr)
+                    .setAlbumTitle(albumStr)
+                    .setExtras(extras)
+                    .apply {
+                        if (song.thumbnail.isNotBlank()) setArtworkUri(Uri.parse(song.thumbnail))
+                    }
+                    .build()
+                MediaItem.Builder()
+                    .setMediaId("autoplay_${System.currentTimeMillis()}_$idx")
+                    .setUri(lazyUri)
+                    .setCustomCacheKey(song.id)
+                    .setMediaMetadata(meta)
+                    .build()
+            }
+
+            val wasAtLast = player.currentMediaItemIndex >= baseCount - 1
+            player.addMediaItems(newItems)
+            if (resumeImmediately && wasAtLast && player.hasNextMediaItem()) {
+                player.seekToNextMediaItem()
+                player.prepare()
+                player.play()
+            }
+            Log.i("MusicService", "Autoplay Radio encoló ${newItems.size} canciones relacionadas para $videoId")
+        }
+    }
+
+    private fun startSleepCountdown() {
+        sleepTimerJob?.cancel()
+        val player = mediaSession?.player as? ExoPlayer ?: return
+        sleepTimerJob = serviceScope.launch {
+            while (isActive && _sleepTimerRemainingMs.value > 0L) {
+                val rem = _sleepTimerRemainingMs.value
+                // Fade-out suave en los últimos 5 segundos
+                if (rem <= 5_000L && player.isPlaying) {
+                    val vol = (rem.toFloat() / 5_000f).coerceIn(0.05f, 1f)
+                    player.volume = vol
+                }
+                delay(500L)
+                val nextRem = (_sleepTimerRemainingMs.value - 500L).coerceAtLeast(0L)
+                _sleepTimerRemainingMs.value = nextRem
+                if (nextRem == 0L) {
+                    player.pause()
+                    player.volume = 1f
+                    break
+                }
+            }
+        }
+    }
+
+    private fun cancelSleepTimerInternal(clearAfterCurrent: Boolean) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        (mediaSession?.player as? ExoPlayer)?.let { p ->
+            if (!isCrossfading && !isPerformingHandover) p.volume = 1f
+        }
+        if (clearAfterCurrent) {
+            _sleepStopAfterCurrent.value = false
+        }
+    }
 
     private fun getOrCreateFadePlayer(): ExoPlayer {
         fadePlayer?.let { return it }
@@ -579,7 +922,7 @@ class MusicService : MediaSessionService() {
                 }
             }
 
-            if (isUiControllerAttached) return@launch
+            if (isUiControllerAttached && isAppInForeground) return@launch
             val activeItem = player.currentMediaItem ?: return@launch
             if (player.currentMediaItemIndex != currentIndex || activeItem.mediaId != targetMediaId) {
                 return@launch
@@ -618,7 +961,12 @@ class MusicService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onDestroy() {
+        activeInstance = null
         serviceRecoveryJob?.cancel()
+        preloadMonitorJob?.cancel()
+        nextTrackCacheJob?.cancel()
+        autoplayJob?.cancel()
+        sleepTimerJob?.cancel()
         crossfadeJob?.cancel()
         activeFadeJob?.cancel()
         serviceScope.cancel()

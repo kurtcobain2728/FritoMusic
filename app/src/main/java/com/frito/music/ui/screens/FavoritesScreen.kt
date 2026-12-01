@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MusicNote
@@ -25,8 +26,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.frito.music.data.models.AudioFile
+import com.frito.music.ui.components.CollectionDownloadQualityBottomSheet
 import com.frito.music.ui.theme.LocalAppColors
 import com.frito.music.ui.viewmodels.HomeViewModel
 import com.frito.music.ui.viewmodels.OnlineLibraryViewModel
@@ -329,10 +333,50 @@ private fun FavoritesOnlineContent(
             }
         }
         else -> {
+            var showDownloadLikedSheet by remember { mutableStateOf(false) }
+            if (showDownloadLikedSheet) {
+                CollectionDownloadQualityBottomSheet(
+                    collectionTitle = "Me Gusta (YouTube Music)",
+                    subtitleOwner = "Tus favoritos online",
+                    coverUrl = likedSongs.firstOrNull()?.thumbnail,
+                    songs = likedSongs,
+                    isPlaylist = true,
+                    onDismiss = { showDownloadLikedSheet = false }
+                )
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 100.dp, top = 8.dp)
+                contentPadding = PaddingValues(bottom = 110.dp, top = 8.dp)
             ) {
+                item(key = "liked_actions") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                streamViewModel.playArtistSong(likedSongs.first(), playerViewModel, queueSongs = likedSongs)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = appColors.accent),
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = com.frito.music.ui.theme.textColorForBackground(appColors.accent))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Reproducir todo", color = com.frito.music.ui.theme.textColorForBackground(appColors.accent), fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { showDownloadLikedSheet = true },
+                            shape = RoundedCornerShape(22.dp)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, tint = appColors.accent)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Descargar", color = appColors.textPrimary, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
                 itemsIndexed(likedSongs, key = { index, song -> "${song.id}_$index" }) { _, song ->
                     OnlineLikedSongRow(
                         song = song,

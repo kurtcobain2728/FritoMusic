@@ -1,16 +1,22 @@
 package com.frito.music.ui.theme
 
 import android.app.Activity
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
 import androidx.core.view.WindowCompat
 import kotlin.math.pow
 
@@ -93,31 +99,61 @@ fun FritoMusicTheme(
     content: @Composable () -> Unit
 ) {
     val accent = Color(accentColorValue)
+    val customSpec by FritoThemeEngine.activeSpec.collectAsState()
+    val effectiveWallpaperUri = remember(backgroundImageUri, customSpec.enabled, customSpec.customWallpaperPath, customSpec.backgroundOverlay) {
+        when {
+            customSpec.enabled && !customSpec.customWallpaperPath.isNullOrBlank() -> customSpec.customWallpaperPath
+            customSpec.hasScenicBackdrop -> null
+            else -> backgroundImageUri
+        }
+    }
+    val customFontFamily = remember(customSpec.enabled, customSpec.fontPack, customSpec.customFontPath) {
+        FritoThemeEngine.resolveFontFamily(customSpec)
+    }
 
-    val appColors: AppColors = when (themeMode) {
+    val appColors: AppColors = if (customSpec.enabled) {
+        val hasWallpaper = !effectiveWallpaperUri.isNullOrBlank()
+        val parsedBg = FritoThemeEngine.parseHexColor(customSpec.backgroundColorHex, Color(0xFF121212))
+        val parsedSurface = FritoThemeEngine.parseHexColor(customSpec.surfaceColorHex, Color(0xFF1A1A1A))
+        val parsedAccent = FritoThemeEngine.parseHexColor(customSpec.accentColorHex, accent)
+        val parsedTextPrimary = FritoThemeEngine.parseHexColor(customSpec.textPrimaryHex, if (customSpec.isDark) Color.White else Color.Black)
+        val parsedTextSecondary = FritoThemeEngine.parseHexColor(customSpec.textSecondaryHex, parsedTextPrimary.copy(alpha = 0.72f))
+        AppColors(
+            background = if (hasWallpaper) Color.Transparent else parsedBg,
+            surface = if (hasWallpaper) parsedSurface.copy(alpha = 0.78f) else parsedSurface,
+            accent = parsedAccent,
+            textPrimary = if (hasWallpaper) Color.White else parsedTextPrimary,
+            textSecondary = if (hasWallpaper) Color.White.copy(alpha = 0.78f) else parsedTextSecondary,
+            isDark = if (hasWallpaper) true else customSpec.isDark,
+            themeMode = themeMode,
+            backgroundImageUri = effectiveWallpaperUri
+        )
+    } else when (themeMode) {
         "Color predominante" -> {
             // --- LÓGICA INTELIGENTE DE COLOR PREDOMINANTE ---
             val dominantColor = accent
             val luminance = calculateLuminance(dominantColor)
             val isDominantDark = luminance <= 0.35
 
-            // El texto primario se calcula por contraste WCAG
-            val textPrimary = textColorForBackground(dominantColor)
-            // El texto secundario es igual pero con opacidad (0.72 mantiene
-            // contraste >= ~4.5:1 en fondos de luminancia media)
-            val textSecondary = textPrimary.copy(alpha = 0.72f)
-            // La superficie es una variación del color dominante
-            val surface = adjustColorForSurface(dominantColor)
+            // Si hay fondo de pantalla, mantener texto de alto contraste (blanco sobre scrim tintado)
+            val hasWallpaper = !backgroundImageUri.isNullOrBlank()
+            val textPrimary = if (hasWallpaper) Color.White else textColorForBackground(dominantColor)
+            val textSecondary = textPrimary.copy(alpha = 0.76f)
+            val surface = if (hasWallpaper) {
+                adjustColorForSurface(dominantColor).copy(alpha = 0.76f)
+            } else {
+                adjustColorForSurface(dominantColor)
+            }
 
             AppColors(
-                background = dominantColor,
+                background = if (hasWallpaper) Color.Transparent else dominantColor,
                 surface = surface,
-                accent = textPrimary, // El acento (botones activos, íconos) sigue el contraste
+                accent = if (hasWallpaper) dominantColor else textPrimary,
                 textPrimary = textPrimary,
                 textSecondary = textSecondary,
-                isDark = isDominantDark,
+                isDark = if (hasWallpaper) true else isDominantDark,
                 themeMode = themeMode,
-                backgroundImageUri = null // En modo predominante, ignoramos imagen de fondo
+                backgroundImageUri = backgroundImageUri
             )
         }
         else -> {
@@ -200,12 +236,50 @@ fun FritoMusicTheme(
         }
     }
 
-    CompositionLocalProvider(LocalAppColors provides appColors) {
-        MaterialTheme(colorScheme = m3Scheme) {
-            content()
+    val themedTypography = remember(customFontFamily) {
+        val base = Typography()
+        if (customFontFamily == null) base else base.withFontFamily(customFontFamily)
+    }
+
+    CompositionLocalProvider(
+        LocalAppColors provides appColors,
+        LocalCustomThemeSpec provides customSpec,
+        LocalFritoFontFamily provides customFontFamily
+    ) {
+        MaterialTheme(
+            colorScheme = m3Scheme,
+            typography = themedTypography
+        ) {
+            val baseTextStyle = LocalTextStyle.current
+            val effectiveTextStyle = if (customFontFamily != null) {
+                baseTextStyle.copy(fontFamily = customFontFamily)
+            } else {
+                baseTextStyle
+            }
+            CompositionLocalProvider(LocalTextStyle provides effectiveTextStyle) {
+                content()
+            }
         }
     }
 }
+
+private fun Typography.withFontFamily(fontFamily: FontFamily): Typography = copy(
+    displayLarge = displayLarge.copy(fontFamily = fontFamily),
+    displayMedium = displayMedium.copy(fontFamily = fontFamily),
+    displaySmall = displaySmall.copy(fontFamily = fontFamily),
+    headlineLarge = headlineLarge.copy(fontFamily = fontFamily),
+    headlineMedium = headlineMedium.copy(fontFamily = fontFamily),
+    headlineSmall = headlineSmall.copy(fontFamily = fontFamily),
+    titleLarge = titleLarge.copy(fontFamily = fontFamily),
+    titleMedium = titleMedium.copy(fontFamily = fontFamily),
+    titleSmall = titleSmall.copy(fontFamily = fontFamily),
+    bodyLarge = bodyLarge.copy(fontFamily = fontFamily),
+    bodyMedium = bodyMedium.copy(fontFamily = fontFamily),
+    bodySmall = bodySmall.copy(fontFamily = fontFamily),
+    labelLarge = labelLarge.copy(fontFamily = fontFamily),
+    labelMedium = labelMedium.copy(fontFamily = fontFamily),
+    labelSmall = labelSmall.copy(fontFamily = fontFamily)
+)
 
 /**
  * El fondo puede ser Transparent (modo imagen de fondo). Para el colorScheme M3

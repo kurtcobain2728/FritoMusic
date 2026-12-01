@@ -29,9 +29,16 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -39,10 +46,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.frito.music.ui.components.BottomNavBar
@@ -60,6 +69,7 @@ import com.frito.music.ui.viewmodels.StreamViewModel
 import com.frito.music.utils.FastBlurTransformation
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 data class StreamNavEntry(
     val screen: String,
@@ -72,6 +82,7 @@ data class StreamNavEntry(
 class MainActivity : ComponentActivity() {
 
     private var pendingShortcut: ((String) -> Unit)? = null
+    private var pendingThemeFileCallback: ((Uri) -> Unit)? = null
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
@@ -80,6 +91,11 @@ class MainActivity : ComponentActivity() {
         if (!sc.isNullOrBlank()) {
             pendingShortcut?.invoke(sc)
             intent.removeExtra("shortcut")
+        }
+        if (intent.action == android.content.Intent.ACTION_VIEW) {
+            intent.data?.let { uri ->
+                pendingThemeFileCallback?.invoke(uri)
+            }
         }
     }
 
@@ -111,14 +127,44 @@ class MainActivity : ComponentActivity() {
                 backgroundImageUri = backgroundImageUri,
                 isDark = isDark
             ) {
+                var showYouTubeLogin by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                var onboardingJumpToFinalTrigger by remember { mutableIntStateOf(0) }
+
                 if (showOnboarding) {
-                    com.frito.music.ui.screens.OnboardingScreen(
-                        onFinish = {
-                            prefs.edit().putBoolean("has_completed_onboarding", true).apply()
-                            showOnboarding = false
-                            homeViewModel.rescan()
+                    // Mantener OnboardingScreen montado en un Box para NO perder la página del pager
+                    // al abrir YouTubeLoginScreen; al iniciar sesión salta directo a "¡Todo listo!".
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        com.frito.music.ui.screens.OnboardingScreen(
+                            onFinish = {
+                                prefs.edit()
+                                    .putBoolean("has_completed_onboarding", true)
+                                    .putBoolean("battery_startup_prompt_shown", true)
+                                    .putBoolean("yt_startup_prompt_shown", true)
+                                    .apply()
+                                showOnboarding = false
+                                homeViewModel.rescan()
+                            },
+                            onRequestYouTubeLogin = {
+                                showYouTubeLogin = true
+                            },
+                            jumpToFinalTrigger = onboardingJumpToFinalTrigger
+                        )
+                        if (showYouTubeLogin) {
+                            androidx.activity.compose.BackHandler(enabled = true) {
+                                showYouTubeLogin = false
+                            }
+                            YouTubeLoginScreen(
+                                onBack = { showYouTubeLogin = false },
+                                onLoginSuccess = {
+                                    showYouTubeLogin = false
+                                    onboardingJumpToFinalTrigger++
+                                    streamViewModel.loadHomeContent(forceRefresh = true)
+                                    onlineLibraryViewModel.loadOnlinePlaylists()
+                                    onlineLibraryViewModel.loadLikedSongs()
+                                }
+                            )
                         }
-                    )
+                    }
                 } else {
                     // rememberSaveable: el estado de navegación sobrevive rotaciones
                     var currentTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("inicio") }
@@ -131,8 +177,14 @@ class MainActivity : ComponentActivity() {
                     var selectedStreamPlaylistId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
                     var playlistsInitialTab by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(0) }
                     var isNavigatingBack by remember { mutableStateOf(false) }
-                    var showYouTubeLogin by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
                     var pendingShuffle by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                    var pendingAutoUpdate by remember { mutableStateOf<com.frito.music.data.updater.UpdateInfo?>(null) }
+                    var showAutoUpdateDialog by remember { mutableStateOf(false) }
+                    var isAutoUpdateDownloading by remember { mutableStateOf(false) }
+                    var autoUpdateProgress by remember { mutableFloatStateOf(0f) }
+                    var showBatteryStartupDialog by remember { mutableStateOf(false) }
+                    var showYtLoginStartupDialog by remember { mutableStateOf(false) }
+                    val activityScope = rememberCoroutineScope()
 
                     // Gestión de accesos rápidos desde el launcher (App Shortcuts)
                     LaunchedEffect(Unit) {
@@ -256,12 +308,45 @@ class MainActivity : ComponentActivity() {
                     }
 
                     val currentAudio by playerViewModel.currentAudio.collectAsState()
+                    val reconnectBanner by playerViewModel.reconnectStreamBanner.collectAsState()
                     val isHomeSelectionMode by homeViewModel.isSelectionMode.collectAsState()
                     val selectedFolders by homeViewModel.selectedFolderPaths.collectAsState()
                     val selectedAudios by homeViewModel.selectedAudioPaths.collectAsState()
 
                     val context = androidx.compose.ui.platform.LocalContext.current
                     var backPressedTime by remember { mutableStateOf(0L) }
+
+                    // Modales iniciales para usuarios que ya pasaron onboarding:
+                    // 1º Batería sin restricciones -> 2º Recomendación de inicio de sesión con YouTube
+                    LaunchedEffect(Unit) {
+                        val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+                        val ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+                        val batteryShown = prefs.getBoolean("battery_startup_prompt_shown", false)
+                        val ytShown = prefs.getBoolean("yt_startup_prompt_shown", false)
+                        val isYtLoggedIn = com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.value
+                        if (!ignoringBattery && !batteryShown) {
+                            showBatteryStartupDialog = true
+                        } else if (!isYtLoggedIn && !ytShown) {
+                            showYtLoginStartupDialog = true
+                        }
+                    }
+
+                    // Verificación automática silenciosa de actualizaciones en GitHub Releases (1 vez cada 12h)
+                    LaunchedEffect(Unit) {
+                        if (com.frito.music.data.preferences.AppBehaviorPreferences.shouldRunAutoUpdateCheck(context)) {
+                            com.frito.music.data.updater.AppUpdateManager.checkUpdate(context)
+                                .onSuccess { info ->
+                                    com.frito.music.data.preferences.AppBehaviorPreferences.markAutoUpdateCheckRun(context)
+                                    if (info.isUpdateAvailable) {
+                                        pendingAutoUpdate = info
+                                        val dismissed = com.frito.music.data.preferences.AppBehaviorPreferences.getDismissedUpdateVersion(context)
+                                        if (dismissed != info.latestVersion) {
+                                            showAutoUpdateDialog = true
+                                        }
+                                    }
+                                }
+                        }
+                    }
 
                     // Re-escanear la biblioteca cuando una descarga NUEVA termina con éxito,
                     // evitando rescaneos masivos en el arranque inicial.
@@ -322,6 +407,9 @@ class MainActivity : ComponentActivity() {
                         // (Un único BackHandler central evita la competencia entre
                         //  el de MainActivity y el de HomeScreen.)
                         homeViewModel.navigateUp()
+                    } else if (currentTab != "inicio") {
+                        // Regla estándar: desde cualquier otra pestaña principal, Atrás regresa a Inicio
+                        currentTab = "inicio"
                     } else {
                         val currentTime = System.currentTimeMillis()
                         if (currentTime - backPressedTime < 2000) {
@@ -334,14 +422,45 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val appColors = LocalAppColors.current
+                val customThemeSpec = com.frito.music.ui.theme.LocalCustomThemeSpec.current
+                val effectiveBgImage = appColors.backgroundImageUri
+                var incomingThemePreview by remember { mutableStateOf<com.frito.music.ui.theme.FritoThemeSpec?>(null) }
 
-                Box(modifier = Modifier.fillMaxSize()) {
-                    // Pintar fondo global si existe con soporte de blur en todos los Android (API 26+)
-                    if (backgroundImageUri != null) {
+                // Detectar apertura de archivos .fritotheme desde WhatsApp / Telegram / Archivos
+                LaunchedEffect(Unit) {
+                    val handleUri: (Uri) -> Unit = { uri ->
+                        activityScope.launch {
+                            com.frito.music.ui.theme.FritoThemePackManager.importFromUri(context, uri)
+                                .onSuccess { spec -> incomingThemePreview = spec }
+                                .onFailure { err ->
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "No se pudo abrir el tema: ${err.localizedMessage ?: "archivo inválido"}",
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                        }
+                    }
+                    pendingThemeFileCallback = handleUri
+                    if (intent?.action == android.content.Intent.ACTION_VIEW) {
+                        intent.data?.let { uri ->
+                            handleUri(uri)
+                            intent.data = null
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(if (effectiveBgImage == null) appColors.background else Color.Black)
+                ) {
+                    // Pintar fondo global (usuario o empaquetado en .fritotheme) con soporte de blur en API 26+
+                    if (effectiveBgImage != null) {
                         val currentContext = androidx.compose.ui.platform.LocalContext.current
-                        val imageRequest = remember(backgroundImageUri, backgroundBlur) {
+                        val imageRequest = remember(effectiveBgImage, backgroundBlur) {
                             coil.request.ImageRequest.Builder(currentContext)
-                                .data(backgroundImageUri)
+                                .data(effectiveBgImage)
                                 .crossfade(true)
                                 .apply {
                                     if (backgroundBlur > 0f && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
@@ -364,29 +483,142 @@ class MainActivity : ComponentActivity() {
                                 )
                         )
 
-                        // Capa oscura sutil (Scrim) para máxima legibilidad de textos y controles sobre cualquier wallpaper
+                        // Capa tintada (Color predominante) u oscura sutil (Scrim) para máxima legibilidad
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.35f))
+                                .background(
+                                    if (themeMode == "Color predominante" && !customThemeSpec.enabled) {
+                                        Color(accentColor).copy(alpha = 0.48f)
+                                    } else {
+                                        Color.Black.copy(alpha = 0.35f)
+                                    }
+                                )
                         )
+                        if (themeMode == "Color predominante" && !customThemeSpec.enabled) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.22f))
+                            )
+                        }
                     }
+
+                    // Overlay temático GPU (CRT Scanlines en Pixel Art 16-Bit / Rejilla Diagonal HUD en Cyberpunk)
+                    com.frito.music.ui.theme.FritoBackgroundOverlay(spec = customThemeSpec)
 
                     // YouTube Login Screen
                     if (showYouTubeLogin) {
                         YouTubeLoginScreen(
                             onBack = { showYouTubeLogin = false },
-                            onLoginSuccess = { showYouTubeLogin = false }
+                            onLoginSuccess = {
+                                showYouTubeLogin = false
+                                streamViewModel.loadHomeContent(forceRefresh = true)
+                                onlineLibraryViewModel.loadOnlinePlaylists()
+                                onlineLibraryViewModel.loadLikedSongs()
+                            }
                         )
                     } else {
+                    val useLeftRail = customThemeSpec.enabled && customThemeSpec.navBarPosition == "LEFT_RAIL"
+                    val useTopTabs = customThemeSpec.enabled && customThemeSpec.navBarPosition == "TOP_TABS"
+
+                    androidx.compose.foundation.layout.Row(modifier = Modifier.fillMaxSize()) {
+                    if (useLeftRail && currentSubScreen == null && !isHomeSelectionMode) {
+                        com.frito.music.ui.components.SideNavRail(
+                            currentTab = currentTab,
+                            hasUpdateBadge = pendingAutoUpdate != null,
+                            onTabSelected = {
+                                homeViewModel.exitSelectionMode()
+                                currentTab = it
+                            }
+                        )
+                    }
                     Scaffold(
                         // Con edge-to-edge activo, el fondo (color o imagen) se dibuja
                         // bajo las barras del sistema. Las pantallas ya traen su propio
                         // margen superior (48dp >= altura de la status bar), así que
                         // desactivamos el inset por defecto del Scaffold para no duplicar.
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        topBar = {
+                            if (useTopTabs && currentSubScreen == null && !isHomeSelectionMode) {
+                                Box(modifier = Modifier.statusBarsPadding()) {
+                                    BottomNavBar(
+                                        currentTab = currentTab,
+                                        hasUpdateBadge = pendingAutoUpdate != null,
+                                        onTabSelected = {
+                                            homeViewModel.exitSelectionMode()
+                                            currentTab = it
+                                        }
+                                    )
+                                }
+                            }
+                        },
                         bottomBar = {
                             Column(modifier = Modifier.navigationBarsPadding()) {
+                                // Banner flotante no intrusivo cuando vuelve el internet tras un corte de Stream
+                                AnimatedVisibility(
+                                    visible = reconnectBanner != null,
+                                    enter = fadeIn(tween(220)) + expandVertically(tween(240)),
+                                    exit = fadeOut(tween(180)) + shrinkVertically(tween(200))
+                                ) {
+                                    reconnectBanner?.let { session ->
+                                        androidx.compose.foundation.layout.Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 4.dp)
+                                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+                                                .background(appColors.surface.copy(alpha = 0.96f))
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            androidx.compose.material3.Icon(
+                                                imageVector = androidx.compose.material.icons.Icons.Rounded.Wifi,
+                                                contentDescription = null,
+                                                tint = appColors.accent,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            androidx.compose.foundation.layout.Spacer(modifier = Modifier.width(10.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Volvió el internet",
+                                                    color = appColors.textPrimary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                                    maxLines = 1
+                                                )
+                                                Text(
+                                                    text = "¿Retomar ${session.title}?",
+                                                    color = appColors.textSecondary,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            androidx.compose.material3.TextButton(
+                                                onClick = { playerViewModel.resumeInterruptedStreamSession() }
+                                            ) {
+                                                Text(
+                                                    text = "Retomar",
+                                                    color = appColors.accent,
+                                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                                    fontSize = 13.sp
+                                                )
+                                            }
+                                            androidx.compose.material3.IconButton(
+                                                onClick = { playerViewModel.dismissReconnectStreamBanner() },
+                                                modifier = Modifier.size(28.dp)
+                                            ) {
+                                                androidx.compose.material3.Icon(
+                                                    imageVector = androidx.compose.material.icons.Icons.Rounded.Close,
+                                                    contentDescription = "Cerrar",
+                                                    tint = appColors.textSecondary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // MiniPlayer con animación suave de aparición/desaparición
                                 AnimatedVisibility(
                                     visible = currentAudio != null,
@@ -402,9 +634,9 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                                 // La barra inferior se oculta/muestra con animación
-                                // real según haya subpantalla abierta o estemos en modo selección múltiple
+                                // real según haya subpantalla abierta, estemos en modo selección múltiple o usando Riel/TopTabs
                                 AnimatedVisibility(
-                                    visible = currentSubScreen == null && !isHomeSelectionMode,
+                                    visible = currentSubScreen == null && !isHomeSelectionMode && !useLeftRail && !useTopTabs,
                                     enter = fadeIn(tween(AppAnimations.DURATION_FAST)) +
                                             expandVertically(tween(AppAnimations.DURATION_MEDIUM, easing = FastOutSlowInEasing)),
                                     exit = fadeOut(tween(150)) +
@@ -412,6 +644,7 @@ class MainActivity : ComponentActivity() {
                                 ) {
                                     BottomNavBar(
                                         currentTab = currentTab,
+                                        hasUpdateBadge = pendingAutoUpdate != null,
                                         onTabSelected = {
                                             homeViewModel.exitSelectionMode()
                                             currentTab = it
@@ -453,8 +686,8 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        modifier = Modifier.fillMaxSize(),
-                        containerColor = appColors.background
+                        modifier = Modifier.weight(1f).fillMaxSize(),
+                        containerColor = Color.Transparent
                     ) { innerPadding ->
                         val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                         val layoutDir = LocalLayoutDirection.current
@@ -578,7 +811,13 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                         "ecualizador" -> EqualizerScreen(playerViewModel = playerViewModel, onBack = { isNavigatingBack = true; currentSubScreen = null })
-                                        "apariencia" -> AppearanceScreen(themeViewModel = themeViewModel, onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "apariencia" -> AppearanceScreen(
+                                            themeViewModel = themeViewModel,
+                                            onOpenThemeStudio = { isNavigatingBack = false; currentSubScreen = "theme_studio" },
+                                            onBack = { isNavigatingBack = true; currentSubScreen = null }
+                                        )
+                                        "theme_studio" -> ThemeStudioScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "video_settings" -> VideoCanvasSettingsScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
                                         "donaciones" -> DonationsScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
                                         "gestor_descargas" -> DownloadsManagerScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
                                         "ocultos" -> HiddenItemsScreen(homeViewModel = homeViewModel, onBack = { isNavigatingBack = true; currentSubScreen = null })
@@ -815,11 +1054,14 @@ class MainActivity : ComponentActivity() {
                                                 MoreScreen(
                                                     favoritesCount = favorites.size,
                                                     playlistsCount = playlists.size,
+                                                    hasAvailableUpdate = pendingAutoUpdate != null,
                                                     onNavigateToFavorites = { isNavigatingBack = false; currentSubScreen = "favoritos" },
                                                     onNavigateToPlaylists = { isNavigatingBack = false; currentSubScreen = "listas" },
                                                     onNavigateToMigrate = { isNavigatingBack = false; currentSubScreen = "playlist_migrate" },
                                                     onNavigateToEqualizer = { isNavigatingBack = false; currentSubScreen = "ecualizador" },
                                                     onNavigateToAppearance = { isNavigatingBack = false; currentSubScreen = "apariencia" },
+                                                    onNavigateToThemeStudio = { isNavigatingBack = false; currentSubScreen = "theme_studio" },
+                                                    onNavigateToVideoSettings = { isNavigatingBack = false; currentSubScreen = "video_settings" },
                                                     onNavigateToDonations = { isNavigatingBack = false; currentSubScreen = "donaciones" },
                                                     onNavigateToDownloadsManager = { isNavigatingBack = false; currentSubScreen = "gestor_descargas" },
                                                     onNavigateToHidden = { isNavigatingBack = false; currentSubScreen = "ocultos" },
@@ -836,6 +1078,71 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     } // End Scaffold
+                    } // End Row (SideNavRail + Scaffold)
+
+                    // Diálogo rápido al abrir un archivo .fritotheme desde WhatsApp/Telegram/Archivos
+                    val themeToInstall = incomingThemePreview
+                    if (themeToInstall != null) {
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { incomingThemePreview = null },
+                            title = {
+                                Text(
+                                    text = "Instalar tema .fritotheme",
+                                    color = appColors.textPrimary,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = themeToInstall.name,
+                                        color = appColors.accent,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = "Autor: ${themeToInstall.author}",
+                                        color = appColors.textSecondary,
+                                        fontSize = 12.5.sp
+                                    )
+                                    if (themeToInstall.description.isNotBlank()) {
+                                        Text(
+                                            text = themeToInstall.description,
+                                            color = appColors.textSecondary,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                androidx.compose.material3.Button(
+                                    onClick = {
+                                        com.frito.music.ui.theme.FritoThemeEngine.applySpec(context, themeToInstall.copy(enabled = true))
+                                        incomingThemePreview = null
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Tema \"${themeToInstall.name}\" aplicado",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = appColors.accent)
+                                ) {
+                                    Text(
+                                        "Aplicar ahora",
+                                        color = com.frito.music.ui.theme.textColorForBackground(appColors.accent),
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                androidx.compose.material3.TextButton(onClick = { incomingThemePreview = null }) {
+                                    Text("Cancelar", color = appColors.textSecondary)
+                                }
+                            },
+                            containerColor = appColors.surface,
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)
+                        )
+                    }
 
                     // Player Overlay — sube con animación fluida estilo Flutter y se oculta suavemente
                     AnimatedVisibility(
@@ -858,6 +1165,240 @@ class MainActivity : ComponentActivity() {
                                 pushStreamScreen(StreamNavEntry(screen = "stream_artist_detail", artistId = artistId))
                             },
                             onClose = { showPlayerScreen = false }
+                        )
+                    }
+                    // Modal inicial 1: Evitar cortes con pantalla bloqueada (antes del inicio de sesión con YouTube)
+                    if (showBatteryStartupDialog) {
+                        fun proceedAfterBatteryDialog() {
+                            prefs.edit().putBoolean("battery_startup_prompt_shown", true).apply()
+                            showBatteryStartupDialog = false
+                            if (!com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.value &&
+                                !prefs.getBoolean("yt_startup_prompt_shown", false)
+                            ) {
+                                showYtLoginStartupDialog = true
+                            }
+                        }
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { proceedAfterBatteryDialog() },
+                            title = {
+                                Text(
+                                    text = "Evitar cortes con pantalla bloqueada",
+                                    color = appColors.textPrimary,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                    fontSize = 18.sp
+                                )
+                            },
+                            text = {
+                                Text(
+                                    text = "Permite que Frito Music funcione sin restricciones de batería para que tus canciones sigan cambiando automáticamente incluso cuando apagues la pantalla.",
+                                    color = appColors.textSecondary,
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 19.sp
+                                )
+                            },
+                            confirmButton = {
+                                androidx.compose.material3.Button(
+                                    onClick = {
+                                        val intents = listOf(
+                                            android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                                data = Uri.parse("package:${context.packageName}")
+                                            },
+                                            android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        )
+                                        for (intent in intents) {
+                                            try {
+                                                context.startActivity(intent)
+                                                break
+                                            } catch (_: Exception) {}
+                                        }
+                                        proceedAfterBatteryDialog()
+                                    },
+                                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                        containerColor = appColors.accent
+                                    )
+                                ) {
+                                    Text(
+                                        text = "Permitir sin restricciones",
+                                        color = com.frito.music.ui.theme.textColorForBackground(appColors.accent),
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                androidx.compose.material3.TextButton(onClick = { proceedAfterBatteryDialog() }) {
+                                    Text("Ahora no", color = appColors.textSecondary)
+                                }
+                            },
+                            containerColor = appColors.surface,
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(22.dp)
+                        )
+                    }
+
+                    // Modal inicial 2: Recomendación de inicio de sesión con YouTube Music
+                    if (showYtLoginStartupDialog && !showBatteryStartupDialog) {
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = {
+                                prefs.edit().putBoolean("yt_startup_prompt_shown", true).apply()
+                                showYtLoginStartupDialog = false
+                            },
+                            title = {
+                                Text(
+                                    text = "Conecta YouTube Music (Recomendado)",
+                                    color = appColors.textPrimary,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                    fontSize = 18.sp
+                                )
+                            },
+                            text = {
+                                Text(
+                                    text = "Inicia sesión para desbloquear recomendaciones reales, 'Vuelve a escuchar' sincronizado, tus playlists y Me Gusta.",
+                                    color = appColors.textSecondary,
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 19.sp
+                                )
+                            },
+                            confirmButton = {
+                                androidx.compose.material3.Button(
+                                    onClick = {
+                                        prefs.edit().putBoolean("yt_startup_prompt_shown", true).apply()
+                                        showYtLoginStartupDialog = false
+                                        showYouTubeLogin = true
+                                    },
+                                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                        containerColor = appColors.accent
+                                    )
+                                ) {
+                                    Text(
+                                        text = "Iniciar sesión",
+                                        color = com.frito.music.ui.theme.textColorForBackground(appColors.accent),
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                androidx.compose.material3.TextButton(
+                                    onClick = {
+                                        prefs.edit().putBoolean("yt_startup_prompt_shown", true).apply()
+                                        showYtLoginStartupDialog = false
+                                    }
+                                ) {
+                                    Text("Ahora no", color = appColors.textSecondary)
+                                }
+                            },
+                            containerColor = appColors.surface,
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(22.dp)
+                        )
+                    }
+
+                    // Aviso automático dentro de la app cuando hay una nueva versión en GitHub Releases
+                    val autoUpdateInfo = pendingAutoUpdate
+                    if (showAutoUpdateDialog && autoUpdateInfo != null) {
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = {
+                                if (!isAutoUpdateDownloading) showAutoUpdateDialog = false
+                            },
+                            title = {
+                                Text(
+                                    text = "¡Nueva actualización disponible!",
+                                    color = appColors.textPrimary,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                    fontSize = 18.sp
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = "Frito Music v${autoUpdateInfo.latestVersion} ya está disponible en GitHub Releases.",
+                                        color = Color(0xFF00E5FF),
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                        fontSize = 14.sp
+                                    )
+                                    if (autoUpdateInfo.releaseNotes.isNotBlank()) {
+                                        Text(
+                                            text = autoUpdateInfo.releaseNotes.take(360),
+                                            color = appColors.textSecondary,
+                                            fontSize = 12.5.sp,
+                                            lineHeight = 17.sp
+                                        )
+                                    }
+                                    if (isAutoUpdateDownloading) {
+                                        androidx.compose.material3.LinearProgressIndicator(
+                                            progress = { autoUpdateProgress },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(3.dp)),
+                                            color = Color(0xFF00E5FF),
+                                            trackColor = appColors.background
+                                        )
+                                        Text(
+                                            text = "Descargando ${(autoUpdateProgress * 100).toInt()}%...",
+                                            color = appColors.textSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                androidx.compose.material3.Button(
+                                    enabled = !isAutoUpdateDownloading && !autoUpdateInfo.apkUrl.isNullOrBlank(),
+                                    onClick = {
+                                        val apkUrl = autoUpdateInfo.apkUrl ?: return@Button
+                                        val fileName = autoUpdateInfo.apkName ?: "FritoMusic-v${autoUpdateInfo.latestVersion}.apk"
+                                        isAutoUpdateDownloading = true
+                                        autoUpdateProgress = 0f
+                                        activityScope.launch {
+                                            com.frito.music.data.updater.AppUpdateManager.downloadApk(context, apkUrl, fileName) { prog, _, _ ->
+                                                autoUpdateProgress = prog
+                                            }.onSuccess { file ->
+                                                isAutoUpdateDownloading = false
+                                                showAutoUpdateDialog = false
+                                                com.frito.music.data.updater.AppUpdateManager.installApk(context, file)
+                                            }.onFailure { err ->
+                                                isAutoUpdateDownloading = false
+                                                android.widget.Toast.makeText(
+                                                    context,
+                                                    "Error al descargar: ${err.localizedMessage ?: "revisa tu conexión"}",
+                                                    android.widget.Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                        }
+                                    },
+                                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF00E5FF)
+                                    )
+                                ) {
+                                    Text(
+                                        text = if (isAutoUpdateDownloading) "Descargando..." else "Actualizar ahora",
+                                        color = Color.Black,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                androidx.compose.foundation.layout.Row {
+                                    androidx.compose.material3.TextButton(
+                                        enabled = !isAutoUpdateDownloading,
+                                        onClick = {
+                                            com.frito.music.data.preferences.AppBehaviorPreferences.setDismissedUpdateVersion(
+                                                context,
+                                                autoUpdateInfo.latestVersion
+                                            )
+                                            showAutoUpdateDialog = false
+                                        }
+                                    ) {
+                                        Text("Omitir", color = appColors.textSecondary, fontSize = 12.sp)
+                                    }
+                                    androidx.compose.material3.TextButton(
+                                        enabled = !isAutoUpdateDownloading,
+                                        onClick = { showAutoUpdateDialog = false }
+                                    ) {
+                                        Text("Más tarde", color = appColors.textPrimary, fontSize = 12.sp)
+                                    }
+                                }
+                            },
+                            containerColor = appColors.surface,
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(22.dp)
                         )
                     }
                     } // else (not showing YouTube Login)

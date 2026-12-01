@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.rounded.Download
@@ -28,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.frito.music.ui.components.AlbumDownloadQualityBottomSheet
+import com.frito.music.ui.components.StreamSongContextSheet
 import com.frito.music.ui.theme.LocalAppColors
 import com.frito.music.ui.viewmodels.PlayerViewModel
 import com.frito.music.ui.viewmodels.StreamViewModel
@@ -52,6 +54,7 @@ fun StreamAlbumDetailScreen(
         LazyListState()
     }
     var showAlbumDownloadSheet by remember { mutableStateOf(false) }
+    var contextMenuSong by remember { mutableStateOf<SongItem?>(null) }
 
     LaunchedEffect(albumId) {
         streamViewModel.loadAlbumDetails(albumId)
@@ -285,7 +288,8 @@ fun StreamAlbumDetailScreen(
                     StreamAlbumSongItem(
                         index = index + 1,
                         song = song,
-                        onClick = { streamViewModel.playAlbumSong(song, playerViewModel, queueSongs = songs) }
+                        onClick = { streamViewModel.playAlbumSong(song, playerViewModel, queueSongs = songs) },
+                        onMoreClick = { contextMenuSong = song }
                     )
                 }
 
@@ -302,6 +306,15 @@ fun StreamAlbumDetailScreen(
                     onDismiss = { showAlbumDownloadSheet = false }
                 )
             }
+
+            contextMenuSong?.let { selected ->
+                StreamSongContextSheet(
+                    song = selected,
+                    playerViewModel = playerViewModel,
+                    streamViewModel = streamViewModel,
+                    onDismiss = { contextMenuSong = null }
+                )
+            }
         }
     }
 }
@@ -310,7 +323,8 @@ fun StreamAlbumDetailScreen(
 fun StreamAlbumSongItem(
     index: Int,
     song: SongItem,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onMoreClick: (() -> Unit)? = null
 ) {
     val appColors = LocalAppColors.current
 
@@ -345,7 +359,18 @@ fun StreamAlbumSongItem(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(4.dp))
+        if (onMoreClick != null) {
+            IconButton(onClick = onMoreClick, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    imageVector = Icons.Default.MoreVert,
+                    contentDescription = "Más opciones",
+                    tint = appColors.textSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(4.dp))
         Box(
             modifier = Modifier
                 .size(36.dp)

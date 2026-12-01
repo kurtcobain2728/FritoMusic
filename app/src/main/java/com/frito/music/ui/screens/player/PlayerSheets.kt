@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,20 +27,30 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,7 +58,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -208,12 +221,15 @@ internal fun PlayerNerdStatsSheet(
         containerColor = appColors.surface,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
+        val scope = rememberCoroutineScope()
+        var isEditMode by remember(audio.path) { mutableStateOf(false) }
+        var showTechnicalDetails by remember(audio.path) { mutableStateOf(false) }
         var editTitle by remember(audio.path) { mutableStateOf(audio.title) }
         var editArtist by remember(audio.path) { mutableStateOf(audio.artist) }
         var editAlbum by remember(audio.path) { mutableStateOf(audio.album) }
 
         val fileFormat = remember(audio.path, isOnline) {
-            if (isOnline) "Streaming (WebM / Opus)"
+            if (isOnline) "Streaming (WebM / Opus / AAC)"
             else if (audio.path.contains(".")) audio.path.substringAfterLast(".").uppercase()
             else "Desconocido"
         }
@@ -239,16 +255,39 @@ internal fun PlayerNerdStatsSheet(
                 .padding(bottom = 36.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            Text(
-                text = "Información y Metadatos",
-                color = appColors.textPrimary,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(bottom = 16.dp)
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Información de la pista",
+                    color = appColors.textPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                if (!isOnline) {
+                    TextButton(onClick = { isEditMode = !isEditMode }) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = null,
+                            tint = appColors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isEditMode) "Cancelar" else "Editar",
+                            color = appColors.accent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
 
             Text(
-                text = "ESTADÍSTICAS NERD",
+                text = "FICHA MUSICAL",
                 color = appColors.accent,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -262,86 +301,143 @@ internal fun PlayerNerdStatsSheet(
                     .clip(RoundedCornerShape(16.dp))
                     .background(if (isDark) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.03f))
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
+                NerdStatRow("Título", audio.title, appColors)
+                NerdStatRow("Artista", audio.artist, appColors)
+                if (audio.album.isNotBlank() && !audio.album.equals("Álbum Desconocido", ignoreCase = true)) {
+                    NerdStatRow("Álbum", audio.album, appColors)
+                }
                 NerdStatRow("Formato / Códec", fileFormat, appColors)
-                NerdStatRow("Duración", "${formatDuration(audio.durationMs)} (${audio.durationMs / 1000}s)", appColors)
-                NerdStatRow("Tamaño de archivo", fileSizeStr, appColors)
-                NerdStatRow("Ruta / ID", if (isOnline) (currentVideoId ?: audio.path) else audio.path, appColors)
+                NerdStatRow("Duración", formatDuration(audio.durationMs), appColors)
+                NerdStatRow("Tamaño / Origen", fileSizeStr, appColors)
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
-
-            Text(
-                text = "EDITAR METADATOS",
-                color = appColors.accent,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.2.sp,
-                modifier = Modifier.padding(bottom = 8.dp)
-            )
-
-            val fieldColors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = appColors.textPrimary,
-                unfocusedTextColor = appColors.textPrimary,
-                focusedBorderColor = appColors.accent,
-                unfocusedBorderColor = appColors.textSecondary.copy(alpha = 0.4f)
-            )
-
-            OutlinedTextField(
-                value = editTitle,
-                onValueChange = { editTitle = it },
-                label = { Text("Título", color = appColors.textSecondary) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = fieldColors
-            )
-
+            // Detalles técnicos (Ruta / ID) ocultos por defecto para mantener la UI limpia
             Spacer(modifier = Modifier.height(10.dp))
-
-            OutlinedTextField(
-                value = editArtist,
-                onValueChange = { editArtist = it },
-                label = { Text("Artista", color = appColors.textSecondary) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = fieldColors
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            OutlinedTextField(
-                value = editAlbum,
-                onValueChange = { editAlbum = it },
-                label = { Text("Álbum", color = appColors.textSecondary) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = fieldColors
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Button(
-                onClick = {
-                    onSaveMetadata(editTitle, editArtist, editAlbum)
-                    Toast.makeText(context, "Metadatos actualizados", Toast.LENGTH_SHORT).show()
-                    onDismiss()
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = appColors.accent)
+            TextButton(
+                onClick = { showTechnicalDetails = !showTechnicalDetails },
+                modifier = Modifier.align(Alignment.Start)
             ) {
                 Text(
-                    text = "Guardar Cambios",
-                    color = textColorForBackground(appColors.accent),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
+                    text = if (showTechnicalDetails) "Ocultar detalles técnicos" else "Mostrar detalles técnicos",
+                    color = appColors.textSecondary,
+                    fontSize = 12.sp
                 )
+            }
+            if (showTechnicalDetails) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.02f))
+                        .padding(12.dp)
+                ) {
+                    NerdStatRow(
+                        if (isOnline) "ID de YouTube" else "Ruta local",
+                        if (isOnline) (currentVideoId ?: "Stream") else audio.path,
+                        appColors
+                    )
+                }
+            }
+
+            // Edición real de etiquetas ID3/FLAC únicamente para archivos offline si el usuario pulsa "Editar"
+            if (!isOnline && isEditMode) {
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Text(
+                    text = "EDITAR ETIQUETAS LOCALES",
+                    color = appColors.accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+
+                val fieldColors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = appColors.textPrimary,
+                    unfocusedTextColor = appColors.textPrimary,
+                    focusedBorderColor = appColors.accent,
+                    unfocusedBorderColor = appColors.textSecondary.copy(alpha = 0.4f)
+                )
+
+                OutlinedTextField(
+                    value = editTitle,
+                    onValueChange = { editTitle = it },
+                    label = { Text("Título", color = appColors.textSecondary) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = fieldColors
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = editArtist,
+                    onValueChange = { editArtist = it },
+                    label = { Text("Artista", color = appColors.textSecondary) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = fieldColors
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = editAlbum,
+                    onValueChange = { editAlbum = it },
+                    label = { Text("Álbum", color = appColors.textSecondary) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = fieldColors
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Button(
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                val file = File(audio.path)
+                                if (file.exists()) {
+                                    com.frito.music.downloader.AudioTagWriter.writeTags(
+                                        file = file,
+                                        tags = com.frito.music.downloader.AudioTagWriter.AudioTags(
+                                            title = editTitle,
+                                            artist = editArtist,
+                                            album = editAlbum
+                                        )
+                                    )
+                                    com.frito.music.downloader.StorageUtils.scanAudioFile(
+                                        context = context,
+                                        file = file,
+                                        title = editTitle,
+                                        artist = editArtist,
+                                        album = editAlbum
+                                    )
+                                }
+                            }
+                            onSaveMetadata(editTitle, editArtist, editAlbum)
+                            Toast.makeText(context, "Etiquetas actualizadas", Toast.LENGTH_SHORT).show()
+                            onDismiss()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = appColors.accent)
+                ) {
+                    Text(
+                        text = "Guardar Cambios",
+                        color = textColorForBackground(appColors.accent),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
             }
         }
     }
@@ -492,7 +588,11 @@ internal fun PlayerQueueSheet(
     appColors: AppColors,
     haptics: HapticHelper,
     onDismiss: () -> Unit,
-    onPlayIndex: (Int) -> Unit
+    onPlayIndex: (Int) -> Unit,
+    autoplayEnabled: Boolean = true,
+    onToggleAutoplay: (() -> Unit)? = null,
+    onMoveItem: ((Int, Int) -> Unit)? = null,
+    onRemoveItem: ((Int) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isDark = appColors.isDark
@@ -535,7 +635,33 @@ internal fun PlayerQueueSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            if (onToggleAutoplay != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (isDark) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.04f))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Autoplay / Radio continua", color = appColors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Agrega canciones similares automáticamente al finalizar", color = appColors.textSecondary, fontSize = 11.5.sp)
+                    }
+                    Switch(
+                        checked = autoplayEnabled,
+                        onCheckedChange = { onToggleAutoplay() },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = appColors.accent
+                        )
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             if (currentQueue.isEmpty()) {
                 Box(
@@ -587,11 +713,11 @@ internal fun PlayerQueueSheet(
                                     haptics.light()
                                     onPlayIndex(index)
                                 }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
-                                modifier = Modifier.width(28.dp),
+                                modifier = Modifier.width(24.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (isCurrent && isPlaying) {
@@ -611,11 +737,11 @@ internal fun PlayerQueueSheet(
                                 }
                             }
 
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
 
                             Box(
                                 modifier = Modifier
-                                    .size(42.dp)
+                                    .size(40.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(appColors.surface),
                                 contentAlignment = Alignment.Center
@@ -644,13 +770,13 @@ internal fun PlayerQueueSheet(
                                 }
                             }
 
-                            Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
 
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = item.title,
                                     color = if (isCurrent) appColors.accent else appColors.textPrimary,
-                                    fontSize = 14.sp,
+                                    fontSize = 13.5.sp,
                                     fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -658,23 +784,187 @@ internal fun PlayerQueueSheet(
                                 Text(
                                     text = item.artist,
                                     color = appColors.textSecondary,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
 
-                            if (item.durationMs > 0) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = formatDuration(item.durationMs),
-                                    color = appColors.textSecondary,
-                                    fontSize = 12.sp
-                                )
+                            if (onMoveItem != null) {
+                                if (index > 0) {
+                                    IconButton(
+                                        onClick = { onMoveItem(index, index - 1) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "Subir", tint = appColors.textSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                if (index < currentQueue.lastIndex) {
+                                    IconButton(
+                                        onClick = { onMoveItem(index, index + 1) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.ArrowDownward, contentDescription = "Bajar", tint = appColors.textSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                            if (onRemoveItem != null && currentQueue.size > 1) {
+                                IconButton(
+                                    onClick = { onRemoveItem(index) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Quitar", tint = Color(0xFFE57373), modifier = Modifier.size(17.dp))
+                                }
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Hoja rápida del reproductor para Temporizador de Apagado (Sleep Timer)
+ * y Sobrevolumen / Amplificador (100% -> 150% / 200%).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PlayerSleepTimerAndBoostSheet(
+    sleepRemainingMs: Long,
+    stopAfterCurrent: Boolean,
+    boostPercent: Int,
+    extendedBoostUnlocked: Boolean,
+    appColors: AppColors,
+    onStartSleepMinutes: (Int) -> Unit,
+    onSetStopAfterCurrent: () -> Unit,
+    onCancelSleep: () -> Unit,
+    onBoostChange: (Int) -> Unit,
+    onToggleExtendedBoost: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = appColors.surface,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 22.dp)
+                .padding(bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // ── Bloque 1: Sobrevolumen rápido ──
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = appColors.accent)
+                    Text("Sobrevolumen", color = appColors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                }
+                Text(
+                    text = "$boostPercent%",
+                    color = if (boostPercent > 150) Color(0xFFFF7043) else appColors.accent,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+
+            val maxRange = if (extendedBoostUnlocked) 200f else 150f
+            Slider(
+                value = boostPercent.toFloat().coerceIn(100f, maxRange),
+                onValueChange = { onBoostChange(it.toInt()) },
+                valueRange = 100f..maxRange,
+                colors = SliderDefaults.colors(
+                    thumbColor = if (boostPercent > 150) Color(0xFFFF7043) else appColors.accent,
+                    activeTrackColor = if (boostPercent > 150) Color(0xFFFF7043) else appColors.accent
+                )
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Desbloquear hasta 200%", color = appColors.textSecondary, fontSize = 13.sp)
+                Switch(
+                    checked = extendedBoostUnlocked,
+                    onCheckedChange = onToggleExtendedBoost,
+                    colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFFFF7043), checkedThumbColor = Color.White)
+                )
+            }
+
+            HorizontalDivider(color = appColors.textSecondary.copy(alpha = 0.14f))
+
+            // ── Bloque 2: Temporizador de Apagado (Sleep Timer) ──
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = appColors.accent)
+                    Text("Temporizador de apagado", color = appColors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                }
+                if (sleepRemainingMs > 0L || stopAfterCurrent) {
+                    TextButton(onClick = onCancelSleep) {
+                        Text("Cancelar", color = Color(0xFFE57373), fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            if (sleepRemainingMs > 0L) {
+                Text(
+                    text = "Se pausará con fade-out en ${formatDuration(sleepRemainingMs)}",
+                    color = appColors.accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            } else if (stopAfterCurrent) {
+                Text(
+                    text = "Activo: se detendrá al terminar esta canción",
+                    color = appColors.accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(15, 30, 45, 60).forEach { mins ->
+                    OutlinedButton(
+                        onClick = {
+                            onStartSleepMinutes(mins)
+                            onDismiss()
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(vertical = 10.dp)
+                    ) {
+                        Text("${mins}m", color = appColors.textPrimary, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Button(
+                onClick = {
+                    onSetStopAfterCurrent()
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = appColors.accent),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Al terminar esta canción",
+                    color = textColorForBackground(appColors.accent),
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }

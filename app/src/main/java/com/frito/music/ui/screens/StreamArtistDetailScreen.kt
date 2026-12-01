@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
@@ -34,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.frito.music.data.repository.FavoriteArtistsManager
+import com.frito.music.ui.components.StreamSongContextSheet
 import com.frito.music.ui.theme.LocalAppColors
 import com.frito.music.ui.viewmodels.PlayerViewModel
 import com.frito.music.ui.viewmodels.StreamViewModel
@@ -75,6 +77,18 @@ fun StreamArtistDetailScreen(
 
     val listState = rememberSaveable(key = "artist_$artistId", saver = LazyListState.Saver) {
         LazyListState()
+    }
+    var contextMenuSong by remember { mutableStateOf<SongItem?>(null) }
+
+    contextMenuSong?.let { selected ->
+        StreamSongContextSheet(
+            song = selected,
+            playerViewModel = playerViewModel,
+            streamViewModel = streamViewModel,
+            onNavigateToArtist = onNavigateToArtist,
+            onNavigateToAlbum = onNavigateToAlbum,
+            onDismiss = { contextMenuSong = null }
+        )
     }
 
     LaunchedEffect(artistId) {
@@ -395,7 +409,8 @@ fun StreamArtistDetailScreen(
                         StreamArtistSongItem(
                             index = index + 1,
                             song = song,
-                            onClick = { streamViewModel.playArtistSong(song, playerViewModel, queueSongs = songs) }
+                            onClick = { streamViewModel.playArtistSong(song, playerViewModel, queueSongs = songs) },
+                            onMoreClick = { contextMenuSong = song }
                         )
                     }
 
@@ -573,7 +588,8 @@ fun StreamArtistDetailScreen(
 fun StreamArtistSongItem(
     index: Int,
     song: SongItem,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onMoreClick: (() -> Unit)? = null
 ) {
     val appColors = LocalAppColors.current
 
@@ -631,7 +647,18 @@ fun StreamArtistSongItem(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(4.dp))
+        if (onMoreClick != null) {
+            IconButton(onClick = onMoreClick, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    imageVector = Icons.Default.MoreVert,
+                    contentDescription = "Más opciones",
+                    tint = appColors.textSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(4.dp))
         Box(
             modifier = Modifier
                 .size(36.dp)

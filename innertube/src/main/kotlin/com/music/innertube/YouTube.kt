@@ -1119,6 +1119,11 @@ object YouTube {
         innerTube.addToPlaylist(WEB_REMIX, playlistId, videoId)
     }
 
+    suspend fun addMultipleToPlaylist(playlistId: String, videoIds: List<String>) = runCatching {
+        if (videoIds.isEmpty()) return@runCatching
+        innerTube.addMultipleToPlaylist(WEB_REMIX, playlistId, videoIds)
+    }
+
     suspend fun addPlaylistToPlaylist(playlistId: String, addPlaylistId: String) = runCatching {
         innerTube.addPlaylistToPlaylist(WEB_REMIX, playlistId, addPlaylistId)
     }

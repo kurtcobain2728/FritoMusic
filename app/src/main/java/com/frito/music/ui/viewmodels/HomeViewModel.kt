@@ -22,6 +22,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val scanner = MediaScanner(application)
 
     private val _rootNode = MutableStateFlow<FolderNode?>(null)
+    val rootNode: StateFlow<FolderNode?> = _rootNode.asStateFlow()
 
     private val _currentNode = MutableStateFlow<FolderNode?>(null)
     val currentNode: StateFlow<FolderNode?> = _currentNode.asStateFlow()
@@ -178,6 +179,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var scanJob: kotlinx.coroutines.Job? = null
+    private var artistWarmupJob: kotlinx.coroutines.Job? = null
 
     init {
         // Iniciar escaneo en background tan pronto como se crea el ViewModel en MainActivity
@@ -219,7 +221,22 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _currentNode.value = findNodeByPath(root, current.path) ?: root
             }
-            _allAudios.value = flattenAudios(root)
+            val flattened = flattenAudios(root)
+            _allAudios.value = flattened
+            // Precalentar fotos de artistas en segundo plano desde que carga la biblioteca local
+            // para que al abrir "Biblioteca → Artistas" las miniaturas ya estén listas al instante.
+            if (flattened.isNotEmpty() && artistWarmupJob?.isActive != true) {
+                val primaryArtists = flattened
+                    .map { com.frito.music.data.repository.ArtistArtworkRepository.extractPrimaryArtistName(it.artist) }
+                    .distinct()
+                    .sortedBy { it.lowercase(java.util.Locale.ROOT) }
+                artistWarmupJob = viewModelScope.launch(Dispatchers.IO) {
+                    com.frito.music.data.repository.ArtistArtworkRepository.prefetchMissingArtworks(
+                        context = getApplication(),
+                        artistNames = primaryArtists
+                    )
+                }
+            }
         } catch (e: Exception) {
             android.util.Log.e("HomeViewModel", "Error al escanear música: ${e.message}")
         } finally {

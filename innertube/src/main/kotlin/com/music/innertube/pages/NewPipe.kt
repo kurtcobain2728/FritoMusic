@@ -206,7 +206,7 @@ object NewPipeExtractor {
      * Extrae la URL directa del stream de video (.mp4/.webm) para reproducción nativa con ExoPlayer.
      * Prioriza Full HD 1080p (sin saltar a 4K pesados) y 720p60/720p con decodificación por hardware fluida.
      */
-    fun getVideoStreamUrl(videoId: String): String? {
+    fun getVideoStreamUrl(videoId: String, maxHeight: Int = 1080): String? {
         init()
         return try {
             val streamInfo = StreamInfo.getInfo(
@@ -218,8 +218,11 @@ object NewPipeExtractor {
 
             if (allCandidates.isEmpty()) return null
 
-            // Orden de preferencia: 1080p60/1080p30 MP4 -> VP9 1080p -> 720p60/720p30 -> 480p -> 360p
-            val preferredItags = listOf(299, 137, 303, 248, 298, 136, 302, 247, 22, 135, 244, 18)
+            val preferredItags = when {
+                maxHeight <= 480 -> listOf(135, 244, 18, 134, 243)
+                maxHeight <= 720 -> listOf(298, 136, 302, 247, 22, 135, 244, 18)
+                else -> listOf(299, 137, 303, 248, 298, 136, 302, 247, 22, 135, 244, 18)
+            }
             for (itag in preferredItags) {
                 val matched = allCandidates.firstOrNull { it.itagItem?.id == itag }
                 if (matched != null) {
@@ -232,7 +235,7 @@ object NewPipeExtractor {
                 return resText.substringBefore("p", resText).filter { it.isDigit() }.toIntOrNull() ?: 0
             }
 
-            val cappedPool = allCandidates.filter { parseHeight(it.resolution) in 1..1080 }
+            val cappedPool = allCandidates.filter { parseHeight(it.resolution) in 1..maxHeight }
                 .ifEmpty { allCandidates }
 
             val bestCapped = cappedPool.maxByOrNull { parseHeight(it.resolution) }

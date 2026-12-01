@@ -42,12 +42,21 @@ import android.content.pm.PackageManager
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun OnboardingScreen(
-    onFinish: () -> Unit
+    onFinish: () -> Unit,
+    onRequestYouTubeLogin: () -> Unit = {},
+    jumpToFinalTrigger: Int = 0
 ) {
-    val pagerState = rememberPagerState(pageCount = { 5 })
+    val totalPages = 7
+    val pagerState = rememberPagerState(pageCount = { totalPages })
     val coroutineScope = rememberCoroutineScope()
     val appColors = LocalAppColors.current
-    
+
+    LaunchedEffect(jumpToFinalTrigger) {
+        if (jumpToFinalTrigger > 0) {
+            pagerState.animateScrollToPage(totalPages - 1)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -58,12 +67,15 @@ fun OnboardingScreen(
     ) {
         HorizontalPager(
             state = pagerState,
+            userScrollEnabled = false,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) { page ->
             when (page) {
-                0 -> WelcomePage()
+                0 -> WelcomePage(
+                    onNext = { coroutineScope.launch { pagerState.animateScrollToPage(1) } }
+                )
                 1 -> NotificationPermissionPage(
                     onNext = { coroutineScope.launch { pagerState.animateScrollToPage(2) } }
                 )
@@ -74,7 +86,15 @@ fun OnboardingScreen(
                     isActive = pagerState.currentPage == 3,
                     onNext = { coroutineScope.launch { pagerState.animateScrollToPage(4) } }
                 )
-                4 -> FinalPage(onFinish = onFinish)
+                4 -> BatteryOptimizationPermissionPage(
+                    isActive = pagerState.currentPage == 4,
+                    onNext = { coroutineScope.launch { pagerState.animateScrollToPage(5) } }
+                )
+                5 -> YouTubeLoginRecommendationPage(
+                    onLogin = { onRequestYouTubeLogin() },
+                    onSkip = { coroutineScope.launch { pagerState.animateScrollToPage(6) } }
+                )
+                6 -> FinalPage(onFinish = onFinish)
             }
         }
         
@@ -85,7 +105,7 @@ fun OnboardingScreen(
                 .fillMaxWidth(),
             horizontalArrangement = Arrangement.Center
         ) {
-            repeat(5) { iteration ->
+            repeat(totalPages) { iteration ->
                 val isSelected = pagerState.currentPage == iteration
                 val color by animateColorAsState(
                     targetValue = if (isSelected) appColors.accent else appColors.textSecondary.copy(alpha = 0.5f),
@@ -111,7 +131,7 @@ fun OnboardingScreen(
 }
 
 @Composable
-fun WelcomePage() {
+fun WelcomePage(onNext: () -> Unit) {
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val scale by infiniteTransition.animateFloat(
         initialValue = 0.9f,
@@ -154,6 +174,22 @@ fun WelcomePage() {
             color = appColors.textSecondary,
             textAlign = TextAlign.Center
         )
+        Spacer(modifier = Modifier.height(56.dp))
+        Button(
+            onClick = onNext,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = appColors.accent)
+        ) {
+            Text(
+                text = "Siguiente",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = com.frito.music.ui.theme.textColorForBackground(appColors.accent)
+            )
+        }
     }
 }
 
@@ -350,6 +386,85 @@ fun FinalPage(onFinish: () -> Unit) {
             )
         }
     }
+}
+
+@Composable
+fun BatteryOptimizationPermissionPage(
+    isActive: Boolean,
+    onNext: () -> Unit
+) {
+    val context = LocalContext.current
+    fun isBatteryUnrestricted(): Boolean {
+        val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+        return pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+    }
+
+    var granted by remember { mutableStateOf(isBatteryUnrestricted()) }
+    var hasRequested by remember { mutableStateOf(false) }
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, isActive) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                val ok = isBatteryUnrestricted()
+                granted = ok
+                if (isActive && hasRequested) {
+                    hasRequested = false
+                    if (ok) onNext()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    PermissionPageContent(
+        icon = Icons.Filled.BatteryChargingFull,
+        title = "Evitar cortes en pantalla bloqueada",
+        description = "Permite que Frito Music funcione sin restricciones de batería para que las canciones sigan cambiando automáticamente incluso con el teléfono bloqueado.",
+        buttonText = if (granted) "Sin restricciones • Continuar" else "Permitir sin restricciones",
+        isGranted = granted,
+        onRequest = {
+            if (granted) {
+                onNext()
+            } else {
+                hasRequested = true
+                val intents = listOf(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    },
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", context.packageName, null)
+                    }
+                )
+                for (intent in intents) {
+                    try {
+                        context.startActivity(intent)
+                        break
+                    } catch (_: Exception) {}
+                }
+            }
+        },
+        onSkip = onNext
+    )
+}
+
+@Composable
+fun YouTubeLoginRecommendationPage(
+    onLogin: () -> Unit,
+    onSkip: () -> Unit
+) {
+    val isLoggedIn by com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.collectAsState()
+    PermissionPageContent(
+        icon = Icons.Filled.PlayCircle,
+        title = "Conecta YouTube Music (Recomendado)",
+        description = "Inicia sesión para desbloquear recomendaciones reales para ti, 'Vuelve a escuchar' sincronizado, tus playlists y Me Gusta. También puedes usar FritoMusic 100% offline.",
+        buttonText = if (isLoggedIn) "Cuenta conectada" else "Iniciar sesión con YouTube",
+        isGranted = isLoggedIn,
+        onRequest = onLogin,
+        onSkip = onSkip
+    )
 }
 
 @Composable

@@ -12,6 +12,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -226,7 +228,32 @@ fun StreamScreen(
                 onLoginClick = onNavigateToLogin
             )
         } else {
-            // Search Bar
+            // Search Bar + Sugerencias en vivo e historial reciente
+            val context = androidx.compose.ui.platform.LocalContext.current
+            val suggestions by streamViewModel.searchSuggestions.collectAsState()
+            val searchHistory by streamViewModel.searchHistory.collectAsState()
+            var contextMenuTrack by remember { mutableStateOf<StreamableTrack?>(null) }
+
+            LaunchedEffect(Unit) {
+                streamViewModel.loadSearchHistory(context)
+            }
+
+            contextMenuTrack?.let { selected ->
+                com.frito.music.ui.components.StreamSongContextSheet(
+                    videoId = selected.videoId,
+                    title = selected.title,
+                    artist = selected.artist,
+                    albumName = selected.album,
+                    thumbnailUrl = selected.thumbnailUrl,
+                    durationMs = selected.durationMs,
+                    playerViewModel = playerViewModel,
+                    streamViewModel = streamViewModel,
+                    onNavigateToArtist = onNavigateToArtist,
+                    onNavigateToAlbum = onNavigateToAlbum,
+                    onDismiss = { contextMenuTrack = null }
+                )
+            }
+
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = {
@@ -282,8 +309,47 @@ fun StreamScreen(
                 ),
                 shape = RoundedCornerShape(12.dp)
             )
-            
-            Spacer(modifier = Modifier.height(16.dp))
+
+            // Sugerencias de búsqueda en vivo o historial reciente de Stream
+            val chipsToShow = if (searchQuery.length >= 2) suggestions else if (searchQuery.isEmpty()) searchHistory else emptyList()
+            if (chipsToShow.isNotEmpty() && (searchQuery.length >= 2 || searchResults == null)) {
+                androidx.compose.foundation.lazy.LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(chipsToShow.size) { idx ->
+                        val chipText = chipsToShow[idx]
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(appColors.surface)
+                                .clickable {
+                                    streamViewModel.recordSearchQuery(context, chipText)
+                                    streamViewModel.search(chipText)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (searchQuery.isEmpty()) Icons.Default.History else Icons.Default.Search,
+                                contentDescription = null,
+                                tint = appColors.textSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = chipText,
+                                color = appColors.textPrimary,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            } else {
+                Spacer(modifier = Modifier.height(12.dp))
+            }
 
             // Error de reproducción (resolución de URL): banner discreto, no bloquea la pantalla
             if (playbackError != null) {
@@ -434,7 +500,11 @@ fun StreamScreen(
                             items(results, key = { it.videoId }) { track ->
                                 StreamTrackItem(
                                     track = track,
-                                    onClick = { streamViewModel.playTrack(track, playerViewModel, queue = results) }
+                                    onClick = {
+                                        if (searchQuery.length >= 2) streamViewModel.recordSearchQuery(context, searchQuery)
+                                        streamViewModel.playTrack(track, playerViewModel, queue = results)
+                                    },
+                                    onMoreClick = { contextMenuTrack = track }
                                 )
                             }
                         }
@@ -498,7 +568,8 @@ fun StreamScreen(
 @Composable
 fun StreamTrackItem(
     track: StreamableTrack,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onMoreClick: (() -> Unit)? = null
 ) {
     val appColors = LocalAppColors.current
     
@@ -555,8 +626,19 @@ fun StreamTrackItem(
             )
         }
         
-        Spacer(modifier = Modifier.width(16.dp))
-        
+        Spacer(modifier = Modifier.width(6.dp))
+
+        if (onMoreClick != null) {
+            IconButton(onClick = onMoreClick, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    imageVector = Icons.Default.MoreVert,
+                    contentDescription = "Más opciones",
+                    tint = appColors.textSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
         // Play Button
         Box(
             modifier = Modifier

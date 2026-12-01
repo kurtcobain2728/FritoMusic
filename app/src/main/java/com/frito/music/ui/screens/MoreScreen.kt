@@ -34,6 +34,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.frito.music.ui.theme.LocalAppColors
+import com.frito.music.ui.theme.LocalCustomThemeSpec
+import com.frito.music.ui.theme.ChamferCutShape
+import com.frito.music.ui.theme.PixelSteppedShape
+import com.frito.music.ui.theme.frutigerAeroSurface
+import com.frito.music.ui.theme.liquidGlassSurface
+import com.frito.music.ui.theme.vaporSynthSurface
+import com.frito.music.ui.theme.win95Bevel
 
 data class MenuItem(
     val title: String,
@@ -57,6 +64,9 @@ fun MoreScreen(
     onNavigateToStreamQuality: () -> Unit = {},
     onNavigateToCrossfade: () -> Unit = {},
     onNavigateToStorageCache: () -> Unit = {},
+    onNavigateToVideoSettings: () -> Unit = {},
+    onNavigateToThemeStudio: () -> Unit = {},
+    hasAvailableUpdate: Boolean = false,
     favoritesCount: Int,
     playlistsCount: Int
 ) {
@@ -77,6 +87,9 @@ fun MoreScreen(
     var showDownloadDirDialog by remember { mutableStateOf(false) }
     var currentDownloadDir by remember {
         mutableStateOf(com.frito.music.downloader.StorageUtils.getCustomDownloadDirectory(context) ?: "Predeterminado (/FritoMusic)")
+    }
+    val videoSettingsSummary = remember {
+        com.frito.music.data.preferences.AppBehaviorPreferences.getVideoCanvasSummary(context)
     }
 
     val coroutineScope = rememberCoroutineScope()
@@ -156,17 +169,23 @@ fun MoreScreen(
         MenuItem("Favoritos", "$favoritesCount canciones", Icons.Default.Favorite, Color(0xFFFF6B6B)) { onNavigateToFavorites() },
         MenuItem("Listas de Reproducción", "$playlistsCount listas", Icons.AutoMirrored.Filled.FormatListBulleted, appColors.accent) { onNavigateToPlaylists() },
         MenuItem("Calidad de Streaming", qualitySummary, Icons.Default.HighQuality, Color(0xFFE91E63)) { onNavigateToStreamQuality() },
+        MenuItem("Video Canvas y Reproducción", videoSettingsSummary, Icons.Default.OndemandVideo, Color(0xFFFF5722)) { onNavigateToVideoSettings() },
         MenuItem("Crossfade", if (crossfadeEnabled) "$crossfadeDuration s de fundido" else "Desactivado", Icons.Default.GraphicEq, Color(0xFF00E676)) { onNavigateToCrossfade() },
         MenuItem("Almacenamiento y Caché", "${com.frito.music.data.preferences.StorageCacheManager.formatBytes(cacheLimit)} máx • Administrar", Icons.Default.Storage, Color(0xFF3F51B5)) { onNavigateToStorageCache() },
-        MenuItem("Migrar Playlist", "Importa de Spotify, Apple, Deezer, YT y más", Icons.Default.SwapHoriz, Color(0xFF1DB954)) { onNavigateToMigrate() },
+        MenuItem("Migrar Playlist", "Importa de Spotify, Apple, Deezer, YT y más (sin límite)", Icons.Default.SwapHoriz, Color(0xFF1DB954)) { onNavigateToMigrate() },
         MenuItem("Ocultos", "Ver y restaurar archivos y carpetas ocultos", Icons.Default.VisibilityOff, Color(0xFF7E57C2)) { onNavigateToHidden() },
-        MenuItem("Ecualizador", "Ajusta el sonido", Icons.Default.Tune, Color(0xFF00BCD4)) { onNavigateToEqualizer() },
-        MenuItem("Apariencia", "Temas, colores y estilo", Icons.Default.Palette, Color(0xFF9C27B0)) { onNavigateToAppearance() },
+        MenuItem("Ecualizador y Volumen Boost", "Ecualizador + Amplificador hasta 150%+", Icons.Default.Tune, Color(0xFF00BCD4)) { onNavigateToEqualizer() },
+        MenuItem("Apariencia", "Pixel Art, Cyberpunk, Walkman, Vaporwave, Frutiger Aero, Liquid Glass y .fritotheme", Icons.Default.Palette, Color(0xFF9C27B0)) { onNavigateToAppearance() },
         MenuItem("Ubicación de Descarga", currentDownloadDir, Icons.Default.Folder, Color(0xFFFF9800)) { showDownloadDirDialog = true },
         MenuItem("Reproductor Predeterminado", "Configurar en ajustes de Android", Icons.Default.CheckCircle, Color(0xFF2196F3)) { openDefaultApps() },
-        MenuItem("Gestor de Descargas", "Ver estado e historial de descargas", Icons.Default.DownloadDone, Color(0xFF4CAF50)) { onNavigateToDownloadsManager() },
+        MenuItem("Gestor de Descargas", "Ver estado, progreso y reintentar descargas", Icons.Default.DownloadDone, Color(0xFF4CAF50)) { onNavigateToDownloadsManager() },
         MenuItem("Donaciones", "Apoya el proyecto", Icons.Default.CardGiftcard, Color(0xFFFFC107)) { onNavigateToDonations() },
-        MenuItem("Actualizar app", "Versión v$appVersion • Buscar novedades", Icons.Default.SystemUpdate, Color(0xFF00E5FF)) { triggerCheckUpdate() }
+        MenuItem(
+            "Actualizar app",
+            if (hasAvailableUpdate) "¡Nueva versión disponible! Toca para actualizar" else "Versión v$appVersion • Buscar novedades",
+            Icons.Default.SystemUpdate,
+            Color(0xFF00E5FF)
+        ) { triggerCheckUpdate() }
     )
 
     if (showDownloadDirDialog) {
@@ -602,12 +621,45 @@ fun MoreScreen(
 
 @Composable
 fun MenuItemRow(item: MenuItem, appColors: com.frito.music.ui.theme.AppColors) {
+    val customSpec = LocalCustomThemeSpec.current
+    val isVaporwave = customSpec.isVaporwave
+    val isLiquidGlass = customSpec.isLiquidGlass
+    val isVaporSunset = customSpec.isVaporSunset
+    val isFrutigerAero = customSpec.isFrutigerAero
+    val isPixel = customSpec.isPixelArt
+    val isCyber = customSpec.isCyberpunk
+    val secondaryAccent = remember(customSpec.accentSecondaryHex) {
+        com.frito.music.ui.theme.FritoThemeEngine.parseHexColor(customSpec.accentSecondaryHex, Color(0xFF00F0FF))
+    }
+    val cardShape = remember(customSpec.enabled, customSpec.surfaceStyle) {
+        when {
+            isPixel -> PixelSteppedShape(6f)
+            isCyber -> ChamferCutShape(20f, asymmetric = true)
+            isVaporwave -> RoundedCornerShape(0.dp)
+            isLiquidGlass -> RoundedCornerShape(22.dp)
+            isVaporSunset -> RoundedCornerShape(18.dp)
+            isFrutigerAero -> RoundedCornerShape(22.dp)
+            else -> RoundedCornerShape(14.dp)
+        }
+    }
+    val titleColor = if (isVaporwave) Color(0xFF0A0A0A) else appColors.textPrimary
+    val subColor = if (isVaporwave) Color(0xFF333333) else appColors.textSecondary
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(appColors.surface) // Dark grey card background
+            .then(
+                when {
+                    isLiquidGlass -> Modifier.liquidGlassSurface(shape = cardShape, tintColor = appColors.accent, isHighlighted = false)
+                    isVaporSunset -> Modifier.vaporSynthSurface(shape = cardShape, pinkAccent = appColors.accent, cyanAccent = secondaryAccent, isHighlighted = false)
+                    isFrutigerAero -> Modifier.frutigerAeroSurface(shape = cardShape, accentBlue = appColors.accent, accentGreen = secondaryAccent, isHighlighted = false)
+                    isVaporwave -> Modifier.win95Bevel(pressed = false, fillColor = Color(0xFFC0C0C0))
+                    else -> Modifier
+                        .clip(cardShape)
+                        .background(appColors.surface)
+                }
+            )
             .clickable { item.onClick() }
             .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -616,8 +668,8 @@ fun MenuItemRow(item: MenuItem, appColors: com.frito.music.ui.theme.AppColors) {
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(item.iconTint.copy(alpha = 0.15f)),
+                .clip(if (isVaporwave) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp))
+                .background(item.iconTint.copy(alpha = if (isVaporwave) 0.25f else 0.16f)),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -633,14 +685,14 @@ fun MenuItemRow(item: MenuItem, appColors: com.frito.music.ui.theme.AppColors) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = item.title,
-                color = appColors.textPrimary,
+                color = titleColor,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = item.subtitle,
-                color = appColors.textSecondary,
+                color = subColor,
                 fontSize = 14.sp
             )
         }
@@ -650,7 +702,7 @@ fun MenuItemRow(item: MenuItem, appColors: com.frito.music.ui.theme.AppColors) {
         Icon(
             imageVector = Icons.Default.ChevronRight,
             contentDescription = "Go",
-            tint = appColors.textSecondary,
+            tint = subColor,
             modifier = Modifier.size(24.dp)
         )
     }

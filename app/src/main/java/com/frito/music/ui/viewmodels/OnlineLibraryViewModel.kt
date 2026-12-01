@@ -99,11 +99,22 @@ class OnlineLibraryViewModel : ViewModel() {
     val isLoadingPlaylists: StateFlow<Boolean> = _isLoadingPlaylists.asStateFlow()
 
     fun loadOnlinePlaylists() {
+        // Carga instantánea offline-first desde Room mientras refresca en segundo plano desde YouTube
+        val cached = com.frito.music.data.repository.MigratedPlaylistsManager.getCachedOnlinePlaylists()
+        if (cached.isNotEmpty() && _onlinePlaylists.value.isEmpty()) {
+            _onlinePlaylists.value = cached
+        }
         viewModelScope.launch {
-            _isLoadingPlaylists.value = true
+            _isLoadingPlaylists.value = _onlinePlaylists.value.isEmpty()
             val result = withContext(Dispatchers.IO) { YouTubeRepository.getLikedPlaylists() }
-            result.onSuccess { _onlinePlaylists.value = it }
-                .onFailure { _onlineError.value = it.message ?: "No se pudieron cargar tus listas" }
+            result.onSuccess { list ->
+                _onlinePlaylists.value = list
+                com.frito.music.data.repository.MigratedPlaylistsManager.cacheOnlinePlaylists(list)
+            }.onFailure {
+                if (_onlinePlaylists.value.isEmpty()) {
+                    _onlineError.value = it.message ?: "No se pudieron cargar tus listas"
+                }
+            }
             _isLoadingPlaylists.value = false
         }
     }
@@ -114,13 +125,22 @@ class OnlineLibraryViewModel : ViewModel() {
 
     fun loadPlaylistSongs(playlistId: String) {
         viewModelScope.launch {
-            _playlistSongs.value = null
             _onlineError.value = null
+            // Mostrar caché instantánea de Room si ya se había abierto antes
+            val cachedPage = com.frito.music.data.repository.MigratedPlaylistsManager.getCachedPlaylistPage(playlistId)
+            _playlistSongs.value = cachedPage
+
             val result = withContext(Dispatchers.IO) {
                 YouTubeRepository.getPlaylistSongs(playlistId)
             }
-            result.onSuccess { _playlistSongs.value = it }
-                .onFailure { _onlineError.value = it.message ?: "No se pudo abrir la lista" }
+            result.onSuccess { page ->
+                _playlistSongs.value = page
+                com.frito.music.data.repository.MigratedPlaylistsManager.cachePlaylistPage(page)
+            }.onFailure {
+                if (_playlistSongs.value == null) {
+                    _onlineError.value = it.message ?: "No se pudo abrir la lista"
+                }
+            }
         }
     }
 
@@ -268,9 +288,17 @@ class OnlineLibraryViewModel : ViewModel() {
                 }
 
                 _migrationState.value = _migrationState.value.copy(
-                    currentSongProgress = "Creando lista en tu cuenta de YouTube Music..."
+                    currentSongProgress = "Guardando canciones en lotes en YouTube Music..."
                 )
-                val createdId = com.frito.music.service.PlaylistMigratorService.syncToYouTubeAccount(playlist)
+                val createdId = com.frito.music.service.PlaylistMigratorService.syncToYouTubeAccount(
+                    playlist = playlist
+                ) { synced, total ->
+                    _migrationState.value = _migrationState.value.copy(
+                        progressCurrent = synced,
+                        progressTotal = total,
+                        currentSongProgress = "Guardando en YouTube Music ($synced/$total)..."
+                    )
+                }
 
                 val cover = playlist.coverUrl?.takeIf { it.isNotBlank() }
                     ?: playlist.tracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl

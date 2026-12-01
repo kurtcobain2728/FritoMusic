@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RemoveCircleOutline
@@ -22,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.frito.music.ui.components.CollectionDownloadQualityBottomSheet
 import com.frito.music.utils.resize
 import com.frito.music.ui.theme.LocalAppColors
 import com.frito.music.ui.viewmodels.OnlineLibraryViewModel
@@ -48,6 +50,18 @@ fun OnlinePlaylistDetailScreen(
     }
 
     val songs = remember(page) { page?.songs ?: emptyList() }
+    var showDownloadSheet by remember { mutableStateOf(false) }
+
+    if (showDownloadSheet && songs.isNotEmpty()) {
+        CollectionDownloadQualityBottomSheet(
+            collectionTitle = page?.playlist?.title?.ifBlank { "Mi Playlist" } ?: "Mi Playlist",
+            subtitleOwner = page?.playlist?.author?.name ?: "Tú",
+            coverUrl = page?.playlist?.thumbnail,
+            songs = songs,
+            isPlaylist = true,
+            onDismiss = { showDownloadSheet = false }
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -56,6 +70,13 @@ fun OnlinePlaylistDetailScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver", tint = appColors.textPrimary)
+                    }
+                },
+                actions = {
+                    if (songs.isNotEmpty()) {
+                        IconButton(onClick = { showDownloadSheet = true }) {
+                            Icon(Icons.Default.Download, contentDescription = "Descargar lista", tint = appColors.accent)
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = appColors.background)
@@ -72,22 +93,37 @@ fun OnlinePlaylistDetailScreen(
             }
             else -> LazyColumn(
                 modifier = Modifier.padding(padding).fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 40.dp)
+                contentPadding = PaddingValues(bottom = 110.dp)
             ) {
                 item {
-                    Button(
-                        onClick = {
-                            if (songs.isNotEmpty()) {
-                                streamViewModel.playAlbumSong(songs.first(), playerViewModel, queueSongs = songs)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = appColors.accent),
-                        shape = RoundedCornerShape(24.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = com.frito.music.ui.theme.textColorForBackground(appColors.accent))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Reproducir todo", color = com.frito.music.ui.theme.textColorForBackground(appColors.accent), fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = {
+                                if (songs.isNotEmpty()) {
+                                    streamViewModel.playAlbumSong(songs.first(), playerViewModel, queueSongs = songs)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = appColors.accent),
+                            shape = RoundedCornerShape(24.dp)
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = com.frito.music.ui.theme.textColorForBackground(appColors.accent))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Reproducir", color = com.frito.music.ui.theme.textColorForBackground(appColors.accent), fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { showDownloadSheet = true },
+                            shape = RoundedCornerShape(24.dp)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, tint = appColors.accent)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Descargar", color = appColors.textPrimary, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
                 itemsIndexed(songs, key = { index, song -> "${song.id}_$index" }) { index, song ->

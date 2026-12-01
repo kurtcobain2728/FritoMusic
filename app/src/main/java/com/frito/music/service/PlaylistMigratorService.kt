@@ -136,8 +136,97 @@ object PlaylistMigratorService {
         }
         val sub = path.substring(playlistIdx + "/playlist/".length)
         val playlistId = sub.substringBefore('/').substringBefore('?')
-        val embedUrl = "https://open.spotify.com/embed/playlist/$playlistId"
 
+        // 1. Intentar API Web paginada de Spotify (sin límite de 100 canciones)
+        runCatching {
+            val tokenReq = Request.Builder()
+                .url("https://open.spotify.com/get_access_token?reason=transport&productType=web_player")
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .build()
+            val accessToken = PlaybackHttpClient.client.newCall(tokenReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    JSONObject(resp.body.string()).optString("accessToken").takeIf { it.isNotBlank() }
+                } else null
+            }
+            if (!accessToken.isNullOrBlank()) {
+                val metaReq = Request.Builder()
+                    .url("https://api.spotify.com/v1/playlists/$playlistId?fields=name,description,owner(display_name),images,tracks(total)")
+                    .header("Authorization", "Bearer $accessToken")
+                    .header("User-Agent", USER_AGENT)
+                    .build()
+                val metaJson = PlaybackHttpClient.client.newCall(metaReq).execute().use { resp ->
+                    if (resp.isSuccessful) JSONObject(resp.body.string()) else null
+                }
+                if (metaJson != null) {
+                    val title = metaJson.optString("name", "Lista de Spotify")
+                    val description = metaJson.optString("description").takeIf { it.isNotBlank() }
+                    val author = metaJson.optJSONObject("owner")?.optString("display_name").orEmpty().ifBlank { "Spotify" }
+                    val coverUrl = metaJson.optJSONArray("images")?.optJSONObject(0)?.optString("url")
+
+                    val allTracks = mutableListOf<MigratedTrack>()
+                    var nextUrl: String? = "https://api.spotify.com/v1/playlists/$playlistId/tracks?limit=100&offset=0&fields=items(track(name,duration_ms,uri,artists(name),album(name,images))),next"
+                    var pageCount = 0
+                    while (!nextUrl.isNullOrBlank() && pageCount < 50) {
+                        pageCount++
+                        val pageReq = Request.Builder()
+                            .url(nextUrl)
+                            .header("Authorization", "Bearer $accessToken")
+                            .header("User-Agent", USER_AGENT)
+                            .build()
+                        val pageObj = PlaybackHttpClient.client.newCall(pageReq).execute().use { resp ->
+                            if (resp.isSuccessful) JSONObject(resp.body.string()) else null
+                        } ?: break
+
+                        val items = pageObj.optJSONArray("items") ?: break
+                        for (i in 0 until items.length()) {
+                            val trackObj = items.optJSONObject(i)?.optJSONObject("track") ?: continue
+                            val tTitle = trackObj.optString("name")
+                            if (tTitle.isBlank()) continue
+                            val artistsArr = trackObj.optJSONArray("artists")
+                            val tArtist = buildList {
+                                if (artistsArr != null) {
+                                    for (a in 0 until artistsArr.length()) {
+                                        val n = artistsArr.optJSONObject(a)?.optString("name")
+                                        if (!n.isNullOrBlank()) add(n)
+                                    }
+                                }
+                            }.joinToString(", ").ifBlank { "Desconocido" }
+                            val albumObj = trackObj.optJSONObject("album")
+                            val tAlbum = albumObj?.optString("name")?.takeIf { it.isNotBlank() }
+                            val tCover = albumObj?.optJSONArray("images")?.optJSONObject(0)?.optString("url")
+                            val tDur = trackObj.optLong("duration_ms", 0L).takeIf { it > 0 }
+                            allTracks.add(
+                                MigratedTrack(
+                                    title = tTitle,
+                                    artist = tArtist,
+                                    album = tAlbum,
+                                    durationMs = tDur,
+                                    coverUrl = tCover,
+                                    originalUri = trackObj.optString("uri")
+                                )
+                            )
+                        }
+                        val rawNext = pageObj.optString("next")
+                        nextUrl = if (rawNext.isNotBlank() && rawNext != "null") rawNext else null
+                    }
+                    if (allTracks.isNotEmpty()) {
+                        return MigratedPlaylist(
+                            title = title,
+                            description = description,
+                            author = author,
+                            coverUrl = coverUrl,
+                            platform = "Spotify",
+                            tracks = allTracks,
+                            originalUrl = url
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback a embed público si Spotify restringe el token anónimo
+        val embedUrl = "https://open.spotify.com/embed/playlist/$playlistId"
         val (status, body, _) = httpGet(embedUrl)
         if (status != 200) {
             throw Exception("No se pudo acceder a la lista de Spotify (código $status).")
@@ -227,26 +316,49 @@ object PlaylistMigratorService {
         val title = root.optString("title", "Lista de Deezer")
         val author = root.optJSONObject("creator")?.optString("name") ?: "Deezer"
         val coverUrl = root.optString("picture_xl").ifBlank { root.optString("picture_medium") }
-        val rawTracks = root.optJSONObject("tracks")?.optJSONArray("data") ?: JSONArray()
 
         val tracks = mutableListOf<MigratedTrack>()
-        for (i in 0 until rawTracks.length()) {
-            val t = rawTracks.optJSONObject(i) ?: continue
-            val tTitle = t.optString("title")
-            val tArtist = t.optJSONObject("artist")?.optString("name") ?: "Desconocido"
-            val tAlbum = t.optJSONObject("album")?.optString("title")
-            val durationSec = t.optLong("duration", 0L)
-            if (tTitle.isNotBlank()) {
-                tracks.add(
-                    MigratedTrack(
-                        title = tTitle,
-                        artist = tArtist,
-                        album = tAlbum,
-                        durationMs = if (durationSec > 0) durationSec * 1000L else null,
-                        originalUri = t.optString("link")
+        fun appendDeezerArray(arr: JSONArray) {
+            for (i in 0 until arr.length()) {
+                val t = arr.optJSONObject(i) ?: continue
+                val tTitle = t.optString("title")
+                val tArtist = t.optJSONObject("artist")?.optString("name") ?: "Desconocido"
+                val tAlbum = t.optJSONObject("album")?.optString("title")
+                val tCover = t.optJSONObject("album")?.optString("cover_big")?.takeIf { it.isNotBlank() }
+                val durationSec = t.optLong("duration", 0L)
+                if (tTitle.isNotBlank()) {
+                    tracks.add(
+                        MigratedTrack(
+                            title = tTitle,
+                            artist = tArtist,
+                            album = tAlbum,
+                            durationMs = if (durationSec > 0) durationSec * 1000L else null,
+                            coverUrl = tCover,
+                            originalUri = t.optString("link")
+                        )
                     )
-                )
+                }
             }
+        }
+
+        // Paginación completa sin límite de 100 canciones usando /tracks?limit=100&index=...
+        var nextTracksUrl: String? = "https://api.deezer.com/playlist/$playlistId/tracks?limit=100&index=0"
+        var pageCount = 0
+        while (!nextTracksUrl.isNullOrBlank() && pageCount < 50) {
+            pageCount++
+            val (tStatus, tBody, _) = httpGet(nextTracksUrl)
+            if (tStatus != 200) break
+            val tObj = JSONObject(tBody)
+            val dataArr = tObj.optJSONArray("data") ?: break
+            if (dataArr.length() == 0) break
+            appendDeezerArray(dataArr)
+            val rawNext = tObj.optString("next")
+            nextTracksUrl = if (rawNext.isNotBlank() && rawNext != "null") rawNext else null
+        }
+
+        if (tracks.isEmpty()) {
+            val rawTracks = root.optJSONObject("tracks")?.optJSONArray("data") ?: JSONArray()
+            appendDeezerArray(rawTracks)
         }
 
         if (tracks.isEmpty()) {
@@ -274,7 +386,22 @@ object PlaylistMigratorService {
         val playlistId = pairs["list"] ?: throw Exception("No se encontró el parámetro de lista (?list=...) en el enlace de YouTube.")
 
         val page = YouTube.playlist(playlistId).getOrThrow()
-        val tracks = page.songs.map { s ->
+        val allSongs = page.songs.toMutableList()
+        var continuation = page.songsContinuation ?: page.continuation
+        val seenContinuations = mutableSetOf<String>()
+        var pages = 0
+
+        // Seguir TODAS las páginas de continuación de YouTube (sin límite de 100 canciones)
+        while (!continuation.isNullOrBlank() && continuation !in seenContinuations && pages < 50) {
+            seenContinuations.add(continuation)
+            pages++
+            val nextPage = YouTube.playlistContinuation(continuation).getOrNull() ?: break
+            if (nextPage.songs.isEmpty()) break
+            allSongs.addAll(nextPage.songs)
+            continuation = nextPage.continuation
+        }
+
+        val tracks = allSongs.map { s ->
             MigratedTrack(
                 title = s.title,
                 artist = s.artists.joinToString(", ") { it.name }.ifBlank { "YouTube" },
@@ -448,7 +575,10 @@ object PlaylistMigratorService {
         resolvedCount.get()
     }
 
-    suspend fun syncToYouTubeAccount(playlist: MigratedPlaylist): String = withContext(Dispatchers.IO) {
+    suspend fun syncToYouTubeAccount(
+        playlist: MigratedPlaylist,
+        onSyncProgress: ((synced: Int, total: Int) -> Unit)? = null
+    ): String = withContext(Dispatchers.IO) {
         val videoIds = playlist.tracks
             .mapNotNull { it.resolvedVideoId }
             .filter { it.isNotBlank() }
@@ -457,17 +587,20 @@ object PlaylistMigratorService {
             throw Exception("No hay canciones resueltas en YouTube para crear la lista.")
         }
 
-        var batchSucceeded = false
+        // Crear la playlist con un primer lote seguro de hasta 50 canciones y añadir el resto en lotes de 50
+        val chunks = videoIds.chunked(50)
+        val firstChunk = chunks.first()
+        var firstChunkSynced = false
         var playlistId: String? = null
         try {
-            val created = YouTube.createPlaylist(playlist.title, videoIds)
+            val created = YouTube.createPlaylist(playlist.title, firstChunk)
             if (!created.isNullOrBlank()) {
                 playlistId = created
-                batchSucceeded = true
+                firstChunkSynced = true
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            android.util.Log.w("PlaylistMigrator", "Fallo al crear playlist con canciones en lote, reintentando...", e)
+            android.util.Log.w("PlaylistMigrator", "Fallo al crear playlist con primer lote, creando vacía...", e)
         }
         if (playlistId.isNullOrBlank()) {
             playlistId = YouTube.createPlaylist(playlist.title)
@@ -476,23 +609,41 @@ object PlaylistMigratorService {
         }
 
         val cleanId = playlistId.removePrefix("VL")
+        var syncedCount = if (firstChunkSynced) firstChunk.size else 0
+        onSyncProgress?.invoke(syncedCount, videoIds.size)
 
-        // Si la creación en lote falló y se creó vacía, agregamos los videos uno a uno
-        if (!batchSucceeded) {
-            var addedCount = 0
-            for (id in videoIds) {
-                try {
-                    YouTube.addToPlaylist(cleanId, id).getOrThrow()
-                    addedCount++
-                    delay(80L)
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    android.util.Log.w("PlaylistMigrator", "Error agregando video $id a $cleanId", e)
+        val remainingChunks = if (firstChunkSynced) chunks.drop(1) else chunks
+        for (chunk in remainingChunks) {
+            val batchOk = runCatching {
+                YouTube.addMultipleToPlaylist(cleanId, chunk).getOrThrow()
+                true
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                false
+            }
+
+            if (batchOk) {
+                syncedCount += chunk.size
+                onSyncProgress?.invoke(syncedCount, videoIds.size)
+                delay(150L)
+            } else {
+                // Si el lote falló por alguna pista restringida, insertar 1 a 1 en este lote
+                for (id in chunk) {
+                    try {
+                        YouTube.addToPlaylist(cleanId, id).getOrThrow()
+                        syncedCount++
+                        onSyncProgress?.invoke(syncedCount, videoIds.size)
+                        delay(70L)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        android.util.Log.w("PlaylistMigrator", "Error agregando video $id a $cleanId", e)
+                    }
                 }
             }
-            if (addedCount == 0) {
-                throw Exception("Se creó la lista vacía, pero no se pudieron añadir las canciones.")
-            }
+        }
+
+        if (syncedCount == 0) {
+            throw Exception("Se creó la lista vacía, pero no se pudieron añadir las canciones.")
         }
 
         // Vincular a la biblioteca de YouTube Music con Like/Save para que aparezca en FEmusic_liked_playlists

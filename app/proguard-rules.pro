@@ -31,11 +31,15 @@
 -keep class com.frito.music.utils.potoken.PoTokenWebView { *; }
 -keep class com.frito.music.ui.screens.YouTubeLoginScreenKt$* { *; }
 
-# Componentes Android instanciados por el sistema / WorkManager
+# Componentes Android instanciados por el sistema / WorkManager / Room
 -keep class com.frito.music.FritoMusicApplication { *; }
 -keep class com.frito.music.service.MusicService { *; }
 -keep class com.frito.music.widget.FritoMusicWidgetProvider { *; }
 -keep class com.frito.music.downloader.OnlineMusicDownloadWorker { *; }
+-keep class com.frito.music.downloader.DownloadRetryReceiver { *; }
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep @androidx.room.Entity class * { *; }
+-dontwarn androidx.room.paging.**
 
 # Clases opcionales excluidas (Rhino / JSSE / JVM desktop / jsoup re2j) referenciadas por Ktor, OkHttp, jsoup o NewPipeExtractor
 -dontwarn org.mozilla.javascript.**

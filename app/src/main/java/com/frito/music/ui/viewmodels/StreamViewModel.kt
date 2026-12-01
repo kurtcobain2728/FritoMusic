@@ -102,6 +102,14 @@ class StreamViewModel : ViewModel() {
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    private val _searchSuggestions = MutableStateFlow<List<String>>(emptyList())
+    val searchSuggestions: StateFlow<List<String>> = _searchSuggestions.asStateFlow()
+
+    private val _searchHistory = MutableStateFlow<List<String>>(emptyList())
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
+    private var suggestionJob: Job? = null
+
     private val artistPagesCache = mutableMapOf<String, ArtistPage>()
     private val albumPagesCache = mutableMapOf<String, AlbumPage>()
     private val playlistPagesCache = mutableMapOf<String, PlaylistPage>()
@@ -251,8 +259,35 @@ class StreamViewModel : ViewModel() {
         }
     }
 
+    fun loadSearchHistory(context: android.content.Context) {
+        val sp = context.applicationContext.getSharedPreferences("frito_stream_search_history", android.content.Context.MODE_PRIVATE)
+        val raw = sp.getString("queries", "").orEmpty()
+        _searchHistory.value = raw.split("\n").map { it.trim() }.filter { it.isNotBlank() }.take(12)
+    }
+
+    fun recordSearchQuery(context: android.content.Context, query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        val updated = (listOf(clean) + _searchHistory.value.filterNot { it.equals(clean, ignoreCase = true) }).take(12)
+        _searchHistory.value = updated
+        context.applicationContext.getSharedPreferences("frito_stream_search_history", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString("queries", updated.joinToString("\n"))
+            .apply()
+    }
+
+    fun removeSearchHistoryItem(context: android.content.Context, query: String) {
+        val updated = _searchHistory.value.filterNot { it == query }
+        _searchHistory.value = updated
+        context.applicationContext.getSharedPreferences("frito_stream_search_history", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString("queries", updated.joinToString("\n"))
+            .apply()
+    }
+
     fun search(query: String) {
         searchJob?.cancel()
+        suggestionJob?.cancel()
         _searchQuery.value = query
         _errorMessage.value = null
 
@@ -260,7 +295,17 @@ class StreamViewModel : ViewModel() {
             _searchResults.value = null
             _artistResults.value = null
             _playlistResults.value = null
+            _searchSuggestions.value = emptyList()
             return
+        }
+
+        // Sugerencias de búsqueda en vivo de YouTube Music (respuesta ultrarrápida)
+        suggestionJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(180)
+            val suggs = runCatching {
+                com.music.innertube.YouTube.searchSuggestions(query).getOrNull()?.queries.orEmpty()
+            }.getOrDefault(emptyList())
+            _searchSuggestions.value = suggs.take(6)
         }
 
         searchJob = viewModelScope.launch {

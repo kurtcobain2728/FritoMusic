@@ -63,15 +63,16 @@ internal fun NativeVideoCanvasPlayer(
     playbackSpeed: Float,
     playbackPitch: Float,
     albumArtUri: String?,
+    maxHeightOverride: Int? = null,
     onFallbackToCover: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentIsPlaying by rememberUpdatedState(isPlaying)
-    var videoUrl by remember(videoId) { mutableStateOf<String?>(null) }
-    var isLoading by remember(videoId) { mutableStateOf(true) }
-    var isFirstFrameRendered by remember(videoId) { mutableStateOf(false) }
+    var videoUrl by remember(videoId, maxHeightOverride) { mutableStateOf<String?>(null) }
+    var isLoading by remember(videoId, maxHeightOverride) { mutableStateOf(true) }
+    var isFirstFrameRendered by remember(videoId, maxHeightOverride) { mutableStateOf(false) }
 
     val blurImageRequest = remember(albumArtUri, context) {
         albumArtUri?.let {
@@ -82,10 +83,10 @@ internal fun NativeVideoCanvasPlayer(
         }
     }
 
-    LaunchedEffect(videoId) {
+    LaunchedEffect(videoId, maxHeightOverride) {
         isLoading = true
         isFirstFrameRendered = false
-        val result = YouTubeRepository.getVideoStreamUrl(videoId)
+        val result = YouTubeRepository.getVideoStreamUrl(videoId, maxHeightOverride = maxHeightOverride)
         val url = result.getOrNull()
         if (!url.isNullOrBlank()) {
             videoUrl = url

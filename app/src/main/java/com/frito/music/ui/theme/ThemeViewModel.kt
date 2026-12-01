@@ -81,6 +81,52 @@ class ThemeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Extrae el color vibrante/dominante real del fondo de pantalla actual usando AndroidX Palette
+     * y lo aplica instantáneamente como color de acento/predominante.
+     */
+    fun extractColorFromWallpaper(onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val extractedColorLong = withContext(Dispatchers.IO) {
+                runCatching {
+                    val app = getApplication<Application>()
+                    val file = File(app.filesDir, "custom_wallpaper.jpg")
+                    if (!file.exists()) return@runCatching null
+                    val boundsOpts = android.graphics.BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    android.graphics.BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+                    var sample = 1
+                    while (boundsOpts.outWidth / sample > 256 || boundsOpts.outHeight / sample > 256) {
+                        sample *= 2
+                    }
+                    val decodeOpts = android.graphics.BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                    }
+                    val bitmap = android.graphics.BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+                        ?: return@runCatching null
+                    try {
+                        val palette = androidx.palette.graphics.Palette.from(bitmap).generate()
+                        val rgb = palette.getVibrantColor(
+                            palette.getDominantColor(
+                                palette.getMutedColor(0xFF1DB954.toInt())
+                            )
+                        )
+                        (rgb.toLong() and 0xFFFFFFFFL) or 0xFF000000L
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }.getOrNull()
+            }
+            if (extractedColorLong != null) {
+                setAccentColor(extractedColorLong)
+                onResult(true)
+            } else {
+                onResult(false)
+            }
+        }
+    }
+
     fun updateBackgroundBlurPreview(blur: Float) {
         _backgroundBlur.value = blur
     }

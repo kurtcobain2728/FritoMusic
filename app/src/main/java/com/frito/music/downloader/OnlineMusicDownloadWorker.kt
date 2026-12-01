@@ -48,6 +48,7 @@ class OnlineMusicDownloadWorker(
         const val KEY_TRACK_NUMBER = "track_number"
         const val KEY_TOTAL_TRACKS = "total_tracks"
         const val KEY_CONTINUE_ON_ERROR = "continue_on_error"
+        const val KEY_LOCAL_PLAYLIST_ID = "local_playlist_id"
 
         const val CHANNEL_ID = "frito_music_downloads"
         const val CHANNEL_ID_COMPLETE = "frito_music_downloads_complete"
@@ -163,11 +164,60 @@ class OnlineMusicDownloadWorker(
             ?: inputData.getString("quality")
             ?: "normal"
         val continueOnError = inputData.getBoolean(KEY_CONTINUE_ON_ERROR, false)
+        val localPlaylistId = inputData.getString(KEY_LOCAL_PLAYLIST_ID).orEmpty()
 
         val quality = when (qualityStr.lowercase()) {
             "flac", "high", "lossless" -> OnlineQuality.HIGH
             "320kbps", "medium", "saavn" -> OnlineQuality.MEDIUM
             else -> OnlineQuality.NORMAL
+        }
+
+        fun buildFailureData(errMsg: String) = workDataOf(
+            "error" to errMsg,
+            "failed" to true,
+            "trackName" to trackName,
+            "artistName" to artistName,
+            KEY_VIDEO_ID to videoId,
+            KEY_TITLE to trackName,
+            KEY_ARTIST to artistName,
+            KEY_QUALITY to qualityStr,
+            KEY_ALBUM_ART_URL to albumArtUrl,
+            KEY_ALBUM_NAME to albumName,
+            KEY_TRACK_NUMBER to (trackNumber ?: 0),
+            KEY_TOTAL_TRACKS to (totalTracks ?: 0),
+            KEY_LOCAL_PLAYLIST_ID to localPlaylistId
+        )
+
+        // Deduplicación real: si la canción ya existe localmente en Room + disco, no volver a descargarla
+        val existingDownload = com.frito.music.data.local.DownloadRegistry.findExistingDownload(
+            context = applicationContext,
+            videoId = videoId.takeIf { it.isNotBlank() },
+            artist = artistName,
+            title = trackName
+        )
+        if (existingDownload != null) {
+            if (localPlaylistId.isNotBlank()) {
+                runCatching {
+                    val dao = com.frito.music.data.local.FritoDatabase.getInstance(applicationContext).localPlaylistDao()
+                    val nextPos = dao.getMaxPosition(localPlaylistId) + 1
+                    dao.insertTrack(
+                        com.frito.music.data.local.LocalPlaylistTrackEntity(
+                            playlistId = localPlaylistId,
+                            audioPath = existingDownload.filePath,
+                            position = nextPos
+                        )
+                    )
+                }
+            }
+            Log.i(TAG, "Omitida descarga duplicada para '$trackName' (ya existe en ${existingDownload.filePath})")
+            return@withContext Result.success(
+                workDataOf(
+                    "uri" to existingDownload.filePath,
+                    "trackName" to trackName,
+                    "artistName" to artistName,
+                    "skipped_duplicate" to true
+                )
+            )
         }
 
         createNotificationChannels(applicationContext)
@@ -216,12 +266,7 @@ class OnlineMusicDownloadWorker(
                 val err = resolvedResult.exceptionOrNull()?.message ?: "No se pudo obtener enlace de descarga"
                 Log.e(TAG, "Fallo al resolver track: $err")
                 showErrorNotification(completionNotificationId, trackName, artistName, err)
-                val failureData = workDataOf(
-                    "error" to err,
-                    "failed" to true,
-                    "trackName" to trackName,
-                    "artistName" to artistName
-                )
+                val failureData = buildFailureData(err)
                 return@withContext if (continueOnError) Result.success(failureData) else Result.failure(failureData)
             }
 
@@ -397,26 +442,17 @@ class OnlineMusicDownloadWorker(
                 if (!downloadSuccess) {
                     val msg = "Error en la descarga: ${e.message ?: "403"}"
                     showErrorNotification(completionNotificationId, trackName, artistName, msg)
-                    return@withContext Result.failure(
-                        workDataOf(
-                            "error" to msg,
-                            "trackName" to trackName,
-                            "artistName" to artistName
-                        )
-                    )
+                    val failureData = buildFailureData(msg)
+                    return@withContext if (continueOnError) Result.success(failureData) else Result.failure(failureData)
                 }
             }
 
             if (!tempFile.exists() || tempFile.length() == 0L) {
                 tempFile.delete()
-                updateNotification(notificationId, trackName, 0, 100, "Error: archivo vacío", "", artistName, trackNumber, totalTracks)
-                return@withContext Result.failure(
-                    workDataOf(
-                        "error" to "Archivo descargado vacío",
-                        "trackName" to trackName,
-                        "artistName" to artistName
-                    )
-                )
+                val msg = "Archivo descargado vacío"
+                showErrorNotification(completionNotificationId, trackName, artistName, msg)
+                val failureData = buildFailureData(msg)
+                return@withContext if (continueOnError) Result.success(failureData) else Result.failure(failureData)
             }
 
             // Mover al destino final (directo con fallback a MediaStore Scoped Storage)
@@ -461,9 +497,10 @@ class OnlineMusicDownloadWorker(
             }
             tempFile.delete()
 
-            // 1. Descargar y guardar la carátula en máxima resolución HD (solo cuando la carpeta es escribible directamente)
+            // 1. Descargar la carátula en máxima resolución HD, guardarla en carpeta e incrustar tags reales (ID3/FLAC)
             val targetCoverUrl = getHighResCoverUrl(albumArtUrl, resolved.artworkUrl, videoId)
-            if (savedDirect && !targetCoverUrl.isNullOrBlank()) {
+            var downloadedCoverBytes: ByteArray? = null
+            if (!targetCoverUrl.isNullOrBlank()) {
                 runCatching {
                     fun fetchCoverBytes(url: String): ByteArray? {
                         val req = Request.Builder()
@@ -481,15 +518,60 @@ class OnlineMusicDownloadWorker(
                         } else null
 
                     if (artBytes != null && artBytes.isNotEmpty()) {
-                        val coverName = if (albumName.isNotBlank()) "cover.jpg" else "${destinationFile.nameWithoutExtension}.jpg"
-                        val coverFile = File(destinationFile.parentFile, coverName)
-                        if (!coverFile.exists()) {
-                            coverFile.writeBytes(artBytes)
-                            Log.d(TAG, "Carátula HD guardada: ${coverFile.absolutePath} (${artBytes.size / 1024} KB)")
+                        downloadedCoverBytes = artBytes
+                        if (savedDirect) {
+                            val coverName = if (albumName.isNotBlank()) "cover.jpg" else "${destinationFile.nameWithoutExtension}.jpg"
+                            val coverFile = File(destinationFile.parentFile, coverName)
+                            if (!coverFile.exists()) {
+                                coverFile.writeBytes(artBytes)
+                                Log.d(TAG, "Carátula HD guardada: ${coverFile.absolutePath} (${artBytes.size / 1024} KB)")
+                            }
                         }
                     }
                 }.onFailure {
                     Log.w(TAG, "No se pudo descargar la carátula: ${it.message}")
+                }
+            }
+
+            // 1.5 Incrustar metadatos reales (Título, Artista, Álbum, Track #, Carátula) en MP3 / FLAC
+            if (savedDirect) {
+                runCatching {
+                    AudioTagWriter.writeTags(
+                        file = destinationFile,
+                        tags = AudioTagWriter.AudioTags(
+                            title = trackName,
+                            artist = artistName,
+                            album = albumName.ifEmpty { artistName },
+                            trackNumber = trackNumber,
+                            coverBytes = downloadedCoverBytes
+                        )
+                    )
+                }.onFailure {
+                    Log.w(TAG, "Aviso al escribir tags ID3/FLAC para $trackName: ${it.message}")
+                }
+            }
+
+            // 1.6 Registrar en Room (deduplicación futura) y enlazar a playlist offline si corresponde
+            runCatching {
+                com.frito.music.data.local.DownloadRegistry.recordDownload(
+                    context = applicationContext,
+                    videoId = videoId,
+                    filePath = finalSavedUriString,
+                    title = trackName,
+                    artist = artistName,
+                    album = albumName.ifEmpty { null },
+                    quality = qualityStr
+                )
+                if (localPlaylistId.isNotBlank() && savedDirect) {
+                    val dao = com.frito.music.data.local.FritoDatabase.getInstance(applicationContext).localPlaylistDao()
+                    val nextPos = dao.getMaxPosition(localPlaylistId) + 1
+                    dao.insertTrack(
+                        com.frito.music.data.local.LocalPlaylistTrackEntity(
+                            playlistId = localPlaylistId,
+                            audioPath = destinationFile.absolutePath,
+                            position = nextPos
+                        )
+                    )
                 }
             }
 
@@ -559,12 +641,7 @@ class OnlineMusicDownloadWorker(
             Log.e(TAG, "Error durante la descarga online", e)
             val errMsg = e.message ?: "Error desconocido"
             showErrorNotification(completionNotificationId, trackName, artistName, errMsg)
-            val failureData = workDataOf(
-                "error" to errMsg,
-                "failed" to true,
-                "trackName" to trackName,
-                "artistName" to artistName
-            )
+            val failureData = buildFailureData(errMsg)
             if (continueOnError) Result.success(failureData) else Result.failure(failureData)
         }
     }
@@ -741,10 +818,25 @@ class OnlineMusicDownloadWorker(
                 errorMessage
             }
 
+            val retryIntent = Intent(applicationContext, DownloadRetryReceiver::class.java).apply {
+                action = DownloadRetryReceiver.ACTION_RETRY_FAILED
+            }
+            val retryPendingIntent = PendingIntent.getBroadcast(
+                applicationContext,
+                completionNotificationId + 77,
+                retryIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
             val builder = NotificationCompat.Builder(applicationContext, CHANNEL_ID_COMPLETE)
                 .setContentTitle("Error al descargar: $trackName")
-                .setContentText(content)
+                .setContentText("$content • Las demás continúan descargándose")
                 .setSmallIcon(android.R.drawable.stat_notify_error)
+                .addAction(
+                    android.R.drawable.ic_menu_rotate,
+                    "Reintentar fallidos",
+                    retryPendingIntent
+                )
                 .setAutoCancel(true)
                 .setOngoing(false)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)

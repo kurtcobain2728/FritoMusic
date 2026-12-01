@@ -3,6 +3,10 @@ package com.frito.music.ui.viewmodels
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -13,6 +17,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.Tracks
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -20,6 +25,7 @@ import com.frito.music.data.models.AudioFile
 import com.frito.music.data.models.LyricsUiState
 import com.frito.music.data.network.yt.StreamClientUtils
 import com.frito.music.data.network.yt.YouTubeRepository
+import com.frito.music.data.preferences.AppBehaviorPreferences
 import com.frito.music.data.repository.CustomNamesManager
 import com.frito.music.data.repository.FavoritesRepository
 import com.frito.music.data.repository.LyricsRepository
@@ -132,6 +138,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _realAudioFormat = MutableStateFlow<RealAudioFormatInfo?>(null)
     val realAudioFormat: StateFlow<RealAudioFormatInfo?> = _realAudioFormat.asStateFlow()
 
+    private val _autoplayEnabled = MutableStateFlow(AppBehaviorPreferences.isAutoplayEnabled(application))
+    val autoplayEnabled: StateFlow<Boolean> = _autoplayEnabled.asStateFlow()
+
+    val sleepTimerRemainingMs: StateFlow<Long> = MusicService.sleepTimerRemainingMs
+    val sleepStopAfterCurrent: StateFlow<Boolean> = MusicService.sleepStopAfterCurrent
+
+    private val _reconnectStreamBanner = MutableStateFlow<InterruptedStreamSession?>(null)
+    val reconnectStreamBanner: StateFlow<InterruptedStreamSession?> = _reconnectStreamBanner.asStateFlow()
+    private var lastInterruptedStreamSession: InterruptedStreamSession? = null
+    private var bannerAutoDismissJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
     private val pendingStreamVideoIds = ConcurrentHashMap<String, String>()
     private var streamResolver: (suspend (String) -> String?)? = null
     private var resolvingIndex = -1
@@ -159,6 +177,92 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     init {
         initializeController()
         startProgressUpdater()
+        registerNetworkMonitor()
+    }
+
+    private fun registerNetworkMonitor() {
+        val app = getApplication<Application>()
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val saved = lastInterruptedStreamSession ?: return
+                viewModelScope.launch(Dispatchers.Main) {
+                    delay(1_200L) // Esperar estabilidad real de red tras reconexión
+                    val session = lastInterruptedStreamSession ?: return@launch
+                    val currentlyPlayingOnline = _currentVideoId.value != null && _isPlaying.value
+                    if (currentlyPlayingOnline) {
+                        lastInterruptedStreamSession = null
+                        return@launch
+                    }
+                    if (AppBehaviorPreferences.isAutoResumeStreamOnReconnect(app)) {
+                        resumeInterruptedStreamSession()
+                    } else {
+                        _reconnectStreamBanner.value = session
+                        bannerAutoDismissJob?.cancel()
+                        bannerAutoDismissJob = viewModelScope.launch {
+                            delay(8_500L)
+                            if (_reconnectStreamBanner.value == session) {
+                                _reconnectStreamBanner.value = null
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        networkCallback = callback
+        runCatching {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+        }
+    }
+
+    fun dismissReconnectStreamBanner() {
+        bannerAutoDismissJob?.cancel()
+        _reconnectStreamBanner.value = null
+        lastInterruptedStreamSession = null
+    }
+
+    fun resumeInterruptedStreamSession() {
+        val session = lastInterruptedStreamSession ?: _reconnectStreamBanner.value ?: return
+        bannerAutoDismissJob?.cancel()
+        _reconnectStreamBanner.value = null
+        lastInterruptedStreamSession = null
+
+        val targetIndex = session.index.coerceIn(0, session.audios.lastIndex)
+        val targetTrack = session.audios[targetIndex]
+        val targetVideoId = session.videoIds.getOrNull(targetIndex) ?: return
+
+        viewModelScope.launch {
+            val resolvedUrl = withContext(Dispatchers.IO) {
+                resolveStreamWithFallback(
+                    videoId = targetVideoId,
+                    title = targetTrack.title,
+                    artist = targetTrack.artist
+                )
+            }
+            if (resolvedUrl.isNullOrBlank()) return@launch
+            val rebuiltAudios = session.audios.mapIndexed { idx, a ->
+                if (idx == targetIndex) a.copy(path = resolvedUrl) else a.copy(path = "")
+            }
+            playStreamQueue(
+                audios = rebuiltAudios,
+                startIndex = targetIndex,
+                videoIds = session.videoIds
+            ) { vid ->
+                val found = session.audios.getOrNull(session.videoIds.indexOf(vid))
+                resolveStreamWithFallback(
+                    videoId = vid,
+                    title = found?.title ?: "",
+                    artist = found?.artist ?: ""
+                )
+            }
+            if (session.positionMs > 1_500L) {
+                delay(400L)
+                seekToMs(session.positionMs)
+            }
+        }
     }
 
     private fun isLocalPath(path: String): Boolean {
@@ -357,6 +461,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     _durationMs.value = controller.duration.coerceAtLeast(0L)
                     if (playbackState == Player.STATE_READY) {
                         updateRealAudioFormat()
+                    }
+                }
+
+                override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                    if (controller.mediaItemCount != _currentQueue.value.size) {
+                        syncQueueFromController(controller)
                     }
                 }
 
@@ -1018,6 +1128,41 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val resumePosMs = controller.currentPosition.coerceAtLeast(0L)
         val shouldResumePlaying = controller.playWhenReady || controller.isPlaying
 
+        // Si el error ocurrió por pérdida real de internet, guardar sesión de Stream para ofrecer "Retomar" al volver la red
+        if (!AppBehaviorPreferences.hasInternetConnection(getApplication())) {
+            val queueSnapshot = _currentQueue.value
+            val idsSnapshot = (0 until controller.mediaItemCount).map { i ->
+                val item = controller.getMediaItemAt(i)
+                videoIdsByMediaId[item.mediaId]
+                    ?: item.mediaMetadata.extras?.getString("videoId")
+                    ?: item.localConfiguration?.customCacheKey
+                    ?: ""
+            }
+            if (queueSnapshot.isNotEmpty() && idsSnapshot.size == queueSnapshot.size && idsSnapshot.all { it.isNotBlank() }) {
+                val track = queueSnapshot.getOrNull(index) ?: _currentAudio.value
+                lastInterruptedStreamSession = InterruptedStreamSession(
+                    audios = queueSnapshot.toList(),
+                    videoIds = idsSnapshot,
+                    index = index.coerceIn(0, queueSnapshot.lastIndex),
+                    positionMs = resumePosMs,
+                    title = track?.title ?: currentItem.mediaMetadata.title?.toString() ?: "Stream",
+                    artist = track?.artist ?: currentItem.mediaMetadata.artist?.toString() ?: ""
+                )
+            }
+            runCatching { controller.pause() }
+            android.widget.Toast.makeText(
+                getApplication(),
+                "Sin conexión a internet. Puedes reproducir tu música offline.",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        // Si la app está en segundo plano / pantalla bloqueada, dejar que MusicService recupere autónomamente
+        if (!MusicService.isAppInForeground) {
+            return
+        }
+
         val httpCode = findHttpStatusCode(error)
         val itemUri = currentItem.localConfiguration?.uri?.toString()
         val effectiveUrl = itemUri?.takeIf { it.startsWith("http") }
@@ -1306,6 +1451,136 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         playlistRepository.deletePlaylist(playlistId)
     }
 
+    private fun syncQueueFromController(controller: MediaController) {
+        val list = mutableListOf<AudioFile>()
+        for (i in 0 until controller.mediaItemCount) {
+            val item = controller.getMediaItemAt(i)
+            val id = item.mediaId
+            val meta = item.mediaMetadata
+            val metaExtras = meta.extras
+            val itemVideoId = metaExtras?.getString("videoId")
+                ?: item.localConfiguration?.customCacheKey
+            if (!itemVideoId.isNullOrBlank()) {
+                videoIdsByMediaId[id] = itemVideoId
+            }
+            val audio = audioFilesMap[id] ?: AudioFile(
+                id = id.hashCode().toLong(),
+                title = meta.title?.toString() ?: "Desconocido",
+                artist = meta.artist?.toString() ?: "Artista Desconocido",
+                path = metaExtras?.getString("path") ?: item.localConfiguration?.uri?.toString() ?: "",
+                durationMs = metaExtras?.getLong("durationMs", 0L)?.takeIf { it > 0 } ?: 0L,
+                sizeBytes = 0L,
+                albumUri = meta.artworkUri?.toString(),
+                album = meta.albumTitle?.toString() ?: metaExtras?.getString("album") ?: "Álbum Desconocido",
+                dateAdded = 0L
+            ).also { audioFilesMap[id] = it }
+            list.add(audio)
+        }
+        _currentQueue.value = list
+        _currentQueueIndex.value = controller.currentMediaItemIndex.coerceAtLeast(0)
+    }
+
+    private fun buildSingleMediaItem(audio: AudioFile, videoId: String?): MediaItem {
+        val key = "q${queueGeneration}-add-${System.nanoTime()}"
+        audioFilesMap[key] = audio
+        if (!videoId.isNullOrBlank()) {
+            videoIdsByMediaId[key] = videoId
+            pendingStreamVideoIds[key] = videoId
+        }
+        val uri = when {
+            audio.path.startsWith("http://") || audio.path.startsWith("https://") -> Uri.parse(audio.path)
+            !videoId.isNullOrBlank() -> buildLazyStreamUri(videoId, audio.title, audio.artist)
+            audio.path.isNotBlank() -> Uri.fromFile(File(audio.path))
+            else -> Uri.EMPTY
+        }
+        val extras = android.os.Bundle().apply {
+            putString("path", if (!videoId.isNullOrBlank() && audio.path.isBlank()) uri.toString() else audio.path)
+            putString("album", audio.album)
+            if (!videoId.isNullOrBlank()) putString("videoId", videoId)
+            putLong("durationMs", audio.durationMs)
+        }
+        val meta = MediaMetadata.Builder()
+            .setTitle(audio.title)
+            .setArtist(audio.artist)
+            .setAlbumTitle(audio.album)
+            .setExtras(extras)
+            .apply { if (!audio.albumUri.isNullOrBlank()) setArtworkUri(Uri.parse(audio.albumUri)) }
+            .build()
+        return MediaItem.Builder()
+            .setMediaId(key)
+            .setUri(uri)
+            .setMediaMetadata(meta)
+            .apply { if (!videoId.isNullOrBlank()) setCustomCacheKey(videoId) }
+            .build()
+    }
+
+    fun playNext(audio: AudioFile, videoId: String? = null) {
+        val controller = mediaController ?: return
+        if (controller.mediaItemCount == 0) {
+            if (!videoId.isNullOrBlank()) {
+                viewModelScope.launch {
+                    val url = withContext(Dispatchers.IO) {
+                        resolveStreamWithFallback(videoId, audio.title, audio.artist)
+                    } ?: return@launch
+                    playStreamQueue(listOf(audio.copy(path = url)), 0, listOf(videoId)) { vid ->
+                        resolveStreamWithFallback(vid, audio.title, audio.artist)
+                    }
+                }
+            } else {
+                playAudios(listOf(audio), 0)
+            }
+            return
+        }
+        val insertIdx = (controller.currentMediaItemIndex + 1).coerceIn(0, controller.mediaItemCount)
+        controller.addMediaItem(insertIdx, buildSingleMediaItem(audio, videoId))
+        syncQueueFromController(controller)
+    }
+
+    fun addToQueue(audio: AudioFile, videoId: String? = null) {
+        val controller = mediaController ?: return
+        if (controller.mediaItemCount == 0) {
+            playNext(audio, videoId)
+            return
+        }
+        controller.addMediaItem(buildSingleMediaItem(audio, videoId))
+        syncQueueFromController(controller)
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val controller = mediaController ?: return
+        if (fromIndex !in 0 until controller.mediaItemCount || toIndex !in 0 until controller.mediaItemCount) return
+        if (fromIndex == toIndex) return
+        controller.moveMediaItem(fromIndex, toIndex)
+        syncQueueFromController(controller)
+    }
+
+    fun removeQueueItem(index: Int) {
+        val controller = mediaController ?: return
+        if (index !in 0 until controller.mediaItemCount) return
+        if (controller.mediaItemCount == 1) {
+            stopAndClear()
+            return
+        }
+        controller.removeMediaItem(index)
+        syncQueueFromController(controller)
+    }
+
+    fun toggleAutoplay() {
+        val next = !_autoplayEnabled.value
+        _autoplayEnabled.value = next
+        AppBehaviorPreferences.setAutoplayEnabled(getApplication(), next)
+    }
+
+    fun startSleepTimer(minutes: Int) = MusicService.startSleepTimer(minutes)
+    fun setSleepStopAfterCurrent() = MusicService.setSleepStopAfterCurrent()
+    fun cancelSleepTimer() = MusicService.cancelSleepTimer()
+
+    fun addAudioToPlaylist(playlistId: String, audioPath: String) {
+        if (isLocalPath(audioPath)) {
+            playlistRepository.addToPlaylist(playlistId, audioPath)
+        }
+    }
+
     fun addCurrentAudioToPlaylist(playlistId: String) {
         val path = _currentAudio.value?.path ?: return
         if (isLocalPath(path)) {
@@ -1315,6 +1590,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         MusicService.isUiControllerAttached = false
+        bannerAutoDismissJob?.cancel()
+        networkCallback?.let { cb ->
+            runCatching {
+                val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            }
+        }
+        networkCallback = null
         recoveryJob?.cancel()
         recoveryJob = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
@@ -1324,6 +1607,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         super.onCleared()
     }
 }
+
+data class InterruptedStreamSession(
+    val audios: List<AudioFile>,
+    val videoIds: List<String>,
+    val index: Int,
+    val positionMs: Long,
+    val title: String,
+    val artist: String
+)
 
 data class RealAudioFormatInfo(
     val codec: String,

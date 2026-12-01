@@ -23,11 +23,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +63,7 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SyncedLyricsView(
     lyricsState: LyricsUiState,
@@ -73,8 +79,28 @@ fun SyncedLyricsView(
     playbackSpeed: Float = 1f,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val shareScope = rememberCoroutineScope()
     var syncOffsetMs by remember(title, artist) { mutableLongStateOf(0L) }
+    var showSharePicker by remember(title, artist) { mutableStateOf(false) }
+    var isSharingCard by remember { mutableStateOf(false) }
     val effectivePositionMs = (positionMs + syncOffsetMs).coerceAtLeast(0L)
+
+    val shareableLines = remember(lyricsState) {
+        when (lyricsState) {
+            is LyricsUiState.Success -> {
+                if (lyricsState.lyrics.lines.isNotEmpty()) {
+                    lyricsState.lyrics.lines.map { it.text.trim() }.filter { it.isNotBlank() }
+                } else {
+                    lyricsState.lyrics.plainLyrics.orEmpty()
+                        .lines()
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                }
+            }
+            else -> emptyList()
+        }
+    }
 
     Box(
         modifier = modifier
@@ -92,8 +118,12 @@ fun SyncedLyricsView(
         ) {
             Spacer(modifier = Modifier.height(10.dp))
 
-            // ── BARRA SUPERIOR: "Letra >" con indicador de deslizar para volver ──
-            LyricsTopBar(onClose = onClose)
+            // ── BARRA SUPERIOR: "Letra >" + botón Compartir frase ──
+            LyricsTopBar(
+                onClose = onClose,
+                canShare = shareableLines.isNotEmpty(),
+                onShareClick = { showSharePicker = true }
+            )
 
             Spacer(modifier = Modifier.height(8.dp))
 
@@ -135,6 +165,130 @@ fun SyncedLyricsView(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // ── Selector de 1–4 líneas para generar Tarjeta Compartible de Frase ──
+    if (showSharePicker && shareableLines.isNotEmpty()) {
+        val selectedIndices = remember(shareableLines) { mutableStateListOf<Int>() }
+        ModalBottomSheet(
+            onDismissRequest = { if (!isSharingCard) showSharePicker = false },
+            containerColor = Color(0xFF16161C),
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "Crear tarjeta de frase",
+                    color = Color.White,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Selecciona hasta 4 líneas (${selectedIndices.size}/4)",
+                    color = Color.White.copy(alpha = 0.65f),
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 2.dp, bottom = 12.dp)
+                )
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 340.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(shareableLines) { idx, lineText ->
+                        val isSelected = selectedIndices.contains(idx)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isSelected) accentColor.copy(alpha = 0.28f)
+                                    else Color.White.copy(alpha = 0.06f)
+                                )
+                                .clickable {
+                                    if (isSelected) {
+                                        selectedIndices.remove(idx)
+                                    } else if (selectedIndices.size < 4) {
+                                        selectedIndices.add(idx)
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = lineText,
+                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.78f),
+                                fontSize = 14.5.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Button(
+                    onClick = {
+                        if (selectedIndices.isEmpty() || isSharingCard) return@Button
+                        val orderedLines = selectedIndices.sorted().mapNotNull { shareableLines.getOrNull(it) }
+                        isSharingCard = true
+                        shareScope.launch {
+                            val ok = com.frito.music.utils.LyricCardShareHelper.generateAndShareCard(
+                                context = context,
+                                title = title,
+                                artist = artist,
+                                albumArtUri = albumArtUri,
+                                selectedLines = orderedLines,
+                                accentColorInt = accentColor.toArgb()
+                            )
+                            isSharingCard = false
+                            showSharePicker = false
+                            if (!ok) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "No se pudo generar la tarjeta de letra",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    },
+                    enabled = selectedIndices.isNotEmpty() && !isSharingCard,
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                ) {
+                    if (isSharingCard) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.Share, contentDescription = null, tint = Color.White)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Compartir tarjeta (${selectedIndices.size})",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }
@@ -192,22 +346,24 @@ private fun LyricsAmbientBackdrop(albumArtUri: String?) {
  */
 @Composable
 private fun LyricsTopBar(
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    canShare: Boolean = false,
+    onShareClick: () -> Unit = {}
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 10.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { onClose() },
-            verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 24.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { onClose() }
         ) {
             Text(
                 text = "Letra",
@@ -224,27 +380,58 @@ private fun LyricsTopBar(
             )
         }
 
-        // Indicador visual para volver deslizando
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color.White.copy(alpha = 0.08f))
-                .padding(horizontal = 10.dp, vertical = 6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.KeyboardArrowDown,
-                contentDescription = "Desliza para volver",
-                tint = Color.White.copy(alpha = 0.7f),
-                modifier = Modifier.size(16.dp)
-            )
-            Text(
-                text = "Desliza para volver",
-                color = Color.White.copy(alpha = 0.7f),
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium
-            )
+            if (canShare) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .clickable { onShareClick() }
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Share,
+                        contentDescription = "Compartir frase",
+                        tint = Color.White,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "Tarjeta",
+                        color = Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            // Indicador visual para volver deslizando
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White.copy(alpha = 0.08f))
+                    .clickable { onClose() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "Desliza para volver",
+                    tint = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Volver",
+                    color = Color.White.copy(alpha = 0.7f),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
         }
     }
 }

@@ -843,39 +843,52 @@ object YouTubeRepository {
     }
 
     fun invalidateVideoStreamCache(videoId: String) {
-        videoStreamUrlCache.remove(videoId)
+        videoStreamUrlCache.keys.removeAll { it == videoId || it.startsWith("${videoId}_") }
     }
 
     suspend fun hasVideoTrack(videoId: String): Boolean = withContext(Dispatchers.IO) {
         runCatching {
-            videoStreamUrlCache[videoId]?.let { cached ->
+            val effectiveMaxHeight = appContext?.let {
+                com.frito.music.data.preferences.AppBehaviorPreferences.resolveEffectiveVideoMaxHeight(it)
+            } ?: 1080
+            val cacheKey = "${videoId}_$effectiveMaxHeight"
+            videoStreamUrlCache[cacheKey]?.let { cached ->
                 if (System.currentTimeMillis() < cached.expiresAtMs) return@withContext true
-                videoStreamUrlCache.remove(videoId)
+                videoStreamUrlCache.remove(cacheKey)
             }
-            val res = getVideoStreamUrl(videoId)
+            val res = getVideoStreamUrl(videoId, maxHeightOverride = effectiveMaxHeight)
             res.isSuccess && !res.getOrNull().isNullOrBlank()
         }.getOrDefault(false)
     }
 
     /**
-     * Resuelve la URL directa del stream de video (.mp4) para el reproductor nativo.
+     * Resuelve la URL directa del stream de video (.mp4/.webm) respetando la calidad configurada
+     * por el usuario (480p / 720p / 1080p / Automático según red).
      */
-    suspend fun getVideoStreamUrl(videoId: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun getVideoStreamUrl(
+        videoId: String,
+        maxHeightOverride: Int? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            videoStreamUrlCache[videoId]?.let { cached ->
+            val effectiveMaxHeight = (maxHeightOverride ?: appContext?.let {
+                com.frito.music.data.preferences.AppBehaviorPreferences.resolveEffectiveVideoMaxHeight(it)
+            } ?: 1080).coerceIn(360, 1080)
+            val cacheKey = "${videoId}_$effectiveMaxHeight"
+
+            videoStreamUrlCache[cacheKey]?.let { cached ->
                 if (System.currentTimeMillis() < cached.expiresAtMs) {
                     return@runCatching cached.url
                 } else {
-                    videoStreamUrlCache.remove(videoId)
+                    videoStreamUrlCache.remove(cacheKey)
                 }
             }
 
-            // 1. Extraer directo vía NewPipeExtractor
-            val directVideoUrl = NewPipeExtractor.getVideoStreamUrl(videoId)
+            // 1. Extraer directo vía NewPipeExtractor respetando el tope de resolución
+            val directVideoUrl = NewPipeExtractor.getVideoStreamUrl(videoId, maxHeight = effectiveMaxHeight)
             if (!directVideoUrl.isNullOrBlank() && isStreamUrlPlayable(directVideoUrl)) {
                 val host = directVideoUrl.toHttpUrlOrNull()?.host.orEmpty()
-                android.util.Log.i("YouTubeRepository", "Stream de video validado vía NewPipeExtractor host=$host")
-                putBounded(videoStreamUrlCache, videoId, CachedUrl(directVideoUrl, System.currentTimeMillis() + STREAM_URL_TTL_MS))
+                android.util.Log.i("YouTubeRepository", "Stream de video ${effectiveMaxHeight}p validado vía NewPipeExtractor host=$host")
+                putBounded(videoStreamUrlCache, cacheKey, CachedUrl(directVideoUrl, System.currentTimeMillis() + STREAM_URL_TTL_MS))
                 return@runCatching directVideoUrl
             }
 
@@ -907,11 +920,11 @@ object YouTubeRepository {
                     (it.mimeType.startsWith("video/mp4") || it.mimeType.startsWith("video/webm")) &&
                         (it.width ?: 0) > 0
                 }
-                val cappedVideoFormats = allVideoFormats.filter { (it.height ?: 0) <= 1080 }
+                val cappedVideoFormats = allVideoFormats.filter { (it.height ?: 0) in 1..effectiveMaxHeight }
                     .ifEmpty { allVideoFormats }
                 val videoFormat = cappedVideoFormats.minWithOrNull(
                     compareBy<com.music.innertube.models.response.PlayerResponse.StreamingData.Format>(
-                        { kotlin.math.abs((it.height ?: 720) - 1080) },
+                        { kotlin.math.abs((it.height ?: 720) - effectiveMaxHeight) },
                         { if (it.mimeType.contains("av01", ignoreCase = true)) 1 else 0 },
                         { if (it.mimeType.startsWith("video/mp4")) 0 else 1 },
                         { -it.bitrate }
@@ -926,10 +939,10 @@ object YouTubeRepository {
                         } ?: rawCandidate
 
                         if (isStreamUrlPlayable(candidateUrl)) {
-                            android.util.Log.i("YouTubeRepository", "Stream de video validado vía ${client.clientName} itag=${videoFormat.itag}")
+                            android.util.Log.i("YouTubeRepository", "Stream de video ${effectiveMaxHeight}p validado vía ${client.clientName} itag=${videoFormat.itag}")
                             val expiresSec = response.streamingData?.expiresInSeconds?.toLong() ?: (STREAM_URL_TTL_MS / 1000L)
                             val ttlMs = (expiresSec * 1000L - 120_000L).coerceIn(60_000L, STREAM_URL_TTL_MS)
-                            putBounded(videoStreamUrlCache, videoId, CachedUrl(candidateUrl, System.currentTimeMillis() + ttlMs))
+                            putBounded(videoStreamUrlCache, cacheKey, CachedUrl(candidateUrl, System.currentTimeMillis() + ttlMs))
                             return@runCatching candidateUrl
                         } else {
                             android.util.Log.d("YouTubeRepository", "Stream de video vía ${client.clientName} rechazado en verificación de red")

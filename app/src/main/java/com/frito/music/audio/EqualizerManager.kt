@@ -2,6 +2,7 @@ package com.frito.music.audio
 
 import android.content.Context
 import android.media.audiofx.Equalizer
+import android.media.audiofx.LoudnessEnhancer
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,8 +20,13 @@ data class EqPreset(
     val name: String
 )
 
+/**
+ * Gestor unificado de Equalizer + LoudnessEnhancer (Sobrevolumen 100% -> 150% / 200%)
+ * acoplado al audioSessionId real de ExoPlayer (funciona tanto offline como en Stream).
+ */
 class EqualizerManager(context: Context) {
     private var equalizer: Equalizer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
     private val prefs = context.applicationContext.getSharedPreferences("equalizer_prefs", Context.MODE_PRIVATE)
 
     private val _isEnabled = MutableStateFlow(prefs.getBoolean("is_enabled", false))
@@ -34,6 +40,13 @@ class EqualizerManager(context: Context) {
 
     private val _selectedPreset = MutableStateFlow(prefs.getInt("selected_preset", -1).toShort())
     val selectedPreset = _selectedPreset.asStateFlow()
+
+    // Sobrevolumen: 100% = normal (0 dB), 150% = zona segura (+7.5 dB), 200% = modo extendido (+15 dB)
+    private val _boostPercent = MutableStateFlow(prefs.getInt("boost_percent", 100).coerceIn(100, 200))
+    val boostPercent = _boostPercent.asStateFlow()
+
+    private val _extendedBoostUnlocked = MutableStateFlow(prefs.getBoolean("boost_extended_unlocked", false))
+    val extendedBoostUnlocked = _extendedBoostUnlocked.asStateFlow()
 
     @Synchronized
     fun attachAudioSession(audioSessionId: Int) {
@@ -89,7 +102,19 @@ class EqualizerManager(context: Context) {
             _bands.value = newBands
         } catch (e: Exception) {
             Log.w("EqualizerManager", "No se pudo adjuntar ecualizador a sesión $audioSessionId: ${e.message}")
-            release()
+            runCatching { equalizer?.release() }
+            equalizer = null
+        }
+
+        // Adjuntar LoudnessEnhancer de forma independiente (si falla EQ igual funciona el sobrevolumen)
+        try {
+            val enhancer = LoudnessEnhancer(audioSessionId)
+            loudnessEnhancer = enhancer
+            applyBoostToHardware(_boostPercent.value)
+        } catch (e: Exception) {
+            Log.w("EqualizerManager", "LoudnessEnhancer no disponible en esta sesión: ${e.message}")
+            runCatching { loudnessEnhancer?.release() }
+            loudnessEnhancer = null
         }
     }
 
@@ -97,6 +122,8 @@ class EqualizerManager(context: Context) {
     fun release() {
         runCatching { equalizer?.release() }
         equalizer = null
+        runCatching { loudnessEnhancer?.release() }
+        loudnessEnhancer = null
     }
 
     @Synchronized
@@ -104,6 +131,39 @@ class EqualizerManager(context: Context) {
         _isEnabled.value = enabled
         runCatching { equalizer?.enabled = enabled }
         prefs.edit().putBoolean("is_enabled", enabled).apply()
+    }
+
+    @Synchronized
+    fun setExtendedBoostUnlocked(unlocked: Boolean) {
+        _extendedBoostUnlocked.value = unlocked
+        prefs.edit().putBoolean("boost_extended_unlocked", unlocked).apply()
+        if (!unlocked && _boostPercent.value > 150) {
+            setBoostPercent(150)
+        }
+    }
+
+    @Synchronized
+    fun setBoostPercent(percent: Int) {
+        val maxAllowed = if (_extendedBoostUnlocked.value) 200 else 150
+        val clamped = percent.coerceIn(100, maxAllowed)
+        _boostPercent.value = clamped
+        prefs.edit().putInt("boost_percent", clamped).apply()
+        applyBoostToHardware(clamped)
+    }
+
+    private fun applyBoostToHardware(percent: Int) {
+        val enhancer = loudnessEnhancer ?: return
+        runCatching {
+            if (percent <= 100) {
+                enhancer.setTargetGain(0)
+                enhancer.enabled = false
+            } else {
+                // Curva controlada: 100% -> 0 mB, 150% -> +750 mB (+7.5 dB), 200% -> +1500 mB (+15 dB)
+                val targetGainMb = ((percent - 100) * 15).coerceIn(0, 1500)
+                enhancer.setTargetGain(targetGainMb)
+                enhancer.enabled = true
+            }
+        }
     }
 
     @Synchronized

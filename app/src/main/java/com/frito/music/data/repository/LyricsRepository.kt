@@ -89,8 +89,22 @@ class LyricsRepository(context: Context) {
             }
         }
 
-        // 2. Caché persistente en disco
+        // 2. Caché persistente en Room + disco (letras 100% offline para pistas ya vistas)
         if (!forceRefresh) {
+            val roomCached = runCatching {
+                com.frito.music.data.local.FritoDatabase.getInstance(appContext).lyricsCacheDao().get(cacheKey)
+            }.getOrNull()
+            if (roomCached != null && roomCached.lyricsText.isNotBlank()) {
+                val parsed = if (roomCached.isSynced) LrcParser.parse(roomCached.lyricsText) else emptyList()
+                return@withContext LyricsData(
+                    title = title,
+                    artist = artist,
+                    lines = parsed,
+                    plainLyrics = roomCached.lyricsText,
+                    isSynced = parsed.isNotEmpty(),
+                    source = "Offline (Caché)"
+                )
+            }
             val cached = getFromDiskCache(cacheKey, title, artist)
             if (cached != null) {
                 return@withContext cached
@@ -445,6 +459,24 @@ class LyricsRepository(context: Context) {
 
     private fun saveToDiskCache(cacheKey: String, data: LyricsData, localFilePath: String? = null) {
         if (data.lines.isEmpty() && data.plainLyrics.isNullOrBlank()) return
+        val syncedText = if (data.lines.isNotEmpty()) formatLinesToLrc(data.lines) else ""
+        val roomPayload = syncedText.ifBlank { data.plainLyrics.orEmpty() }
+        if (roomPayload.isNotBlank()) {
+            runCatching {
+                kotlinx.coroutines.runBlocking {
+                    com.frito.music.data.local.FritoDatabase.getInstance(appContext).lyricsCacheDao().upsert(
+                        com.frito.music.data.local.LyricsCacheEntity(
+                            cacheKey = cacheKey,
+                            title = data.title,
+                            artist = data.artist,
+                            lyricsText = roomPayload,
+                            isSynced = syncedText.isNotBlank(),
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+        }
         runCatching {
             val file = File(getCacheDir(), "$cacheKey.json")
             val json = JSONObject().apply {
@@ -452,8 +484,8 @@ class LyricsRepository(context: Context) {
                 put("artist", data.artist)
                 put("plainLyrics", data.plainLyrics ?: "")
                 put("source", data.source)
-                if (data.lines.isNotEmpty()) {
-                    put("syncedLrc", formatLinesToLrc(data.lines))
+                if (syncedText.isNotBlank()) {
+                    put("syncedLrc", syncedText)
                 }
             }
             file.writeText(json.toString())

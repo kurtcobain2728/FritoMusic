@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Shuffle
@@ -27,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.frito.music.ui.components.CollectionDownloadQualityBottomSheet
 import com.frito.music.ui.theme.LocalAppColors
 import com.frito.music.ui.viewmodels.PlayerViewModel
 import com.frito.music.ui.viewmodels.StreamViewModel
@@ -125,6 +127,18 @@ fun YouTubePlaylistDetailScreen(
             val page = playlistPage!!
             val playlist = page.playlist
             val songs = page.songs
+            var showDownloadPlaylistSheet by remember { mutableStateOf(false) }
+
+            if (showDownloadPlaylistSheet && songs.isNotEmpty()) {
+                CollectionDownloadQualityBottomSheet(
+                    collectionTitle = playlist.title.ifBlank { "Playlist" },
+                    subtitleOwner = playlist.author?.name ?: "YouTube Music",
+                    coverUrl = playlist.thumbnail,
+                    songs = songs,
+                    isPlaylist = true,
+                    onDismiss = { showDownloadPlaylistSheet = false }
+                )
+            }
 
             LazyColumn(
                 state = listState,
@@ -255,11 +269,28 @@ fun YouTubePlaylistDetailScreen(
                                     contentDescription = null,
                                     tint = Color.White
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Reproducir todo",
+                                    text = "Reproducir",
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            // Download Playlist Button
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(appColors.surface)
+                                    .clickable { showDownloadPlaylistSheet = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = "Descargar playlist",
+                                    tint = appColors.accent,
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                         }

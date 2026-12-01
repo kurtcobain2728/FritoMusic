@@ -44,8 +44,13 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
-fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
+fun AppearanceScreen(
+    themeViewModel: ThemeViewModel,
+    onOpenThemeStudio: () -> Unit = {},
+    onBack: () -> Unit
+) {
     val appColors = LocalAppColors.current
+    val customThemeSpec by com.frito.music.ui.theme.FritoThemeEngine.activeSpec.collectAsState()
 
     val themeMode by themeViewModel.themeMode.collectAsState()
     val currentAccentHex by themeViewModel.accentColor.collectAsState()
@@ -55,6 +60,9 @@ fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
     val currentAccentColor = Color(currentAccentHex)
 
     var showColorWheelDialog by remember { mutableStateOf(false) }
+    // 0 = Temas y Estudio (.fritotheme / Pixel Art / Cyberpunk), 1 = Clásico y Fondo de Pantalla
+    var selectedSectionTab by remember { mutableIntStateOf(0) }
+    val appContext = androidx.compose.ui.platform.LocalContext.current
 
     val scrollState = rememberScrollState()
 
@@ -110,8 +118,47 @@ fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
             Spacer(modifier = Modifier.weight(1f))
         }
 
-        Spacer(modifier = Modifier.height(32.dp))
+        Spacer(modifier = Modifier.height(18.dp))
 
+        // Selector unificado: Temas y Estudio (.fritotheme) | Clásico y Fondo
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(appColors.surface)
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf("Temas y Estudio", "Clásico y Fondo").forEachIndexed { idx, label ->
+                val active = selectedSectionTab == idx
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (active) appColors.accent else Color.Transparent)
+                        .clickable { selectedSectionTab = idx }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        color = if (active) com.frito.music.ui.theme.textColorForBackground(appColors.accent) else appColors.textSecondary,
+                        fontSize = 13.5.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        if (selectedSectionTab == 0) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                ThemeStudioEmbeddedContent()
+            }
+        } else {
         // Theme Mode Section
         Column(modifier = Modifier.padding(horizontal = 16.dp)) {
             Text(
@@ -125,29 +172,41 @@ fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
             ThemeOptionItem(
                 title = "Oscuro",
                 icon = Icons.Default.NightsStay,
-                isSelected = themeMode == "Oscuro",
-                onClick = { themeViewModel.setThemeMode("Oscuro") },
+                isSelected = !customThemeSpec.enabled && themeMode == "Oscuro",
+                onClick = {
+                    com.frito.music.ui.theme.FritoThemeEngine.resetToDefault(appContext)
+                    themeViewModel.setThemeMode("Oscuro")
+                },
                 appColors = appColors
             )
             ThemeOptionItem(
                 title = "Claro",
                 icon = Icons.Default.WbSunny,
-                isSelected = themeMode == "Claro",
-                onClick = { themeViewModel.setThemeMode("Claro") },
+                isSelected = !customThemeSpec.enabled && themeMode == "Claro",
+                onClick = {
+                    com.frito.music.ui.theme.FritoThemeEngine.resetToDefault(appContext)
+                    themeViewModel.setThemeMode("Claro")
+                },
                 appColors = appColors
             )
             ThemeOptionItem(
                 title = "Color predominante",
                 icon = Icons.Default.Palette,
-                isSelected = themeMode == "Color predominante",
-                onClick = { themeViewModel.setThemeMode("Color predominante") },
+                isSelected = !customThemeSpec.enabled && themeMode == "Color predominante",
+                onClick = {
+                    com.frito.music.ui.theme.FritoThemeEngine.resetToDefault(appContext)
+                    themeViewModel.setThemeMode("Color predominante")
+                },
                 appColors = appColors
             )
             ThemeOptionItem(
                 title = "Automático",
                 icon = Icons.Default.Smartphone,
-                isSelected = themeMode == "Automático",
-                onClick = { themeViewModel.setThemeMode("Automático") },
+                isSelected = !customThemeSpec.enabled && themeMode == "Automático",
+                onClick = {
+                    com.frito.music.ui.theme.FritoThemeEngine.resetToDefault(appContext)
+                    themeViewModel.setThemeMode("Automático")
+                },
                 appColors = appColors
             )
         }
@@ -179,14 +238,52 @@ fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
                     Text("Seleccionar imagen de fondo", color = appColors.textPrimary)
                 }
             } else {
-                Button(
-                    onClick = { themeViewModel.setBackgroundImage(null) },
-                    colors = ButtonDefaults.buttonColors(containerColor = appColors.surface),
-                    modifier = Modifier.fillMaxWidth()
+                val context = androidx.compose.ui.platform.LocalContext.current
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Default.Delete, contentDescription = null, tint = Color(0xFFF44336))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Quitar imagen de fondo", color = appColors.textPrimary)
+                    Button(
+                        onClick = {
+                            themeViewModel.extractColorFromWallpaper { ok ->
+                                android.widget.Toast.makeText(
+                                    context,
+                                    if (ok) "Color predominante extraído del fondo" else "No se pudo leer la imagen",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = appColors.accent),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Palette,
+                            contentDescription = null,
+                            tint = com.frito.music.ui.theme.textColorForBackground(appColors.accent),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            "Extraer color",
+                            color = com.frito.music.ui.theme.textColorForBackground(appColors.accent),
+                            maxLines = 1
+                        )
+                    }
+
+                    Button(
+                        onClick = { themeViewModel.setBackgroundImage(null) },
+                        colors = ButtonDefaults.buttonColors(containerColor = appColors.surface),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = null,
+                            tint = Color(0xFFF44336),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Quitar fondo", color = appColors.textPrimary, maxLines = 1)
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(20.dp))
@@ -379,6 +476,7 @@ fun AppearanceScreen(themeViewModel: ThemeViewModel, onBack: () -> Unit) {
                 }
             }
         }
+        } // end else (Clásico y Fondo)
     }
 }
 

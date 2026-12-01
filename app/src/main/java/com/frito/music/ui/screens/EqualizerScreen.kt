@@ -40,6 +40,8 @@ fun EqualizerScreen(playerViewModel: PlayerViewModel, onBack: () -> Unit) {
     val bands by eqManager.bands.collectAsState()
     val presets by eqManager.presets.collectAsState()
     val selectedPreset by eqManager.selectedPreset.collectAsState()
+    val boostPercent by eqManager.boostPercent.collectAsState()
+    val extendedBoostUnlocked by eqManager.extendedBoostUnlocked.collectAsState()
     val scrollState = rememberScrollState()
     Column(
         modifier = Modifier
@@ -82,7 +84,107 @@ fun EqualizerScreen(playerViewModel: PlayerViewModel, onBack: () -> Unit) {
             )
         }
 
-        Spacer(modifier = Modifier.height(40.dp))
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // ── Sección Amplificador / Sobrevolumen (100% -> 150% / 200%) ──
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(appColors.surface)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Sobrevolumen (Amplificador)",
+                        color = appColors.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (boostPercent > 100) "Ganancia activa: +${((boostPercent - 100) * 0.15f).toInt()} dB" else "Volumen normal del dispositivo",
+                        color = appColors.textSecondary,
+                        fontSize = 12.5.sp
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            when {
+                                boostPercent > 150 -> Color(0xFFFF7043).copy(alpha = 0.22f)
+                                boostPercent > 100 -> appColors.accent.copy(alpha = 0.22f)
+                                else -> appColors.background
+                            }
+                        )
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "$boostPercent%",
+                        color = when {
+                            boostPercent > 150 -> Color(0xFFFF7043)
+                            boostPercent > 100 -> appColors.accent
+                            else -> appColors.textPrimary
+                        },
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.sp
+                    )
+                }
+            }
+
+            val maxRange = if (extendedBoostUnlocked) 200f else 150f
+            Slider(
+                value = boostPercent.toFloat().coerceIn(100f, maxRange),
+                onValueChange = { eqManager.setBoostPercent(it.toInt()) },
+                valueRange = 100f..maxRange,
+                colors = SliderDefaults.colors(
+                    thumbColor = if (boostPercent > 150) Color(0xFFFF7043) else appColors.accent,
+                    activeTrackColor = if (boostPercent > 150) Color(0xFFFF7043) else appColors.accent,
+                    inactiveTrackColor = appColors.background
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Desbloquear hasta 200%",
+                    color = appColors.textSecondary,
+                    fontSize = 13.sp
+                )
+                Switch(
+                    checked = extendedBoostUnlocked,
+                    onCheckedChange = { eqManager.setExtendedBoostUnlocked(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Color(0xFFFF7043),
+                        uncheckedThumbColor = Color.Gray,
+                        uncheckedTrackColor = appColors.background
+                    )
+                )
+            }
+
+            if (boostPercent > 150) {
+                Text(
+                    text = "Aviso: superar el 150% puede generar distorsión en algunos altavoces. Protege tu audición.",
+                    color = Color(0xFFFFAB91),
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(28.dp))
 
         // Sliders Section
         Row(

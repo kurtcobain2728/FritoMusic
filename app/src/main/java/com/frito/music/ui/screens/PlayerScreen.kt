@@ -10,6 +10,10 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -19,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Download
@@ -68,7 +73,9 @@ import com.frito.music.ui.screens.player.PlayerLocalPlaylistSheet
 import com.frito.music.ui.screens.player.PlayerNerdStatsSheet
 import com.frito.music.ui.screens.player.PlayerProgressSection
 import com.frito.music.ui.screens.player.PlayerQueueSheet
+import com.frito.music.ui.screens.player.PlayerSleepTimerAndBoostSheet
 import com.frito.music.ui.screens.player.PlayerSpeedPitchSheet
+import com.frito.music.ui.screens.player.formatDuration
 import com.frito.music.ui.theme.AppAnimations
 import com.frito.music.ui.theme.Glassmorphism
 import com.frito.music.ui.theme.LocalAppColors
@@ -112,6 +119,11 @@ fun PlayerScreen(
     val playbackPitch by viewModel.playbackPitch.collectAsState()
     val currentQueue by viewModel.currentQueue.collectAsState()
     val currentQueueIndex by viewModel.currentQueueIndex.collectAsState()
+    val autoplayEnabled by viewModel.autoplayEnabled.collectAsState()
+    val sleepRemainingMs by viewModel.sleepTimerRemainingMs.collectAsState()
+    val sleepStopAfterCurrent by viewModel.sleepStopAfterCurrent.collectAsState()
+    val boostPercent by viewModel.equalizerManager.boostPercent.collectAsState()
+    val extendedBoostUnlocked by viewModel.equalizerManager.extendedBoostUnlocked.collectAsState()
 
     var showLyrics by remember { mutableStateOf(false) }
     var showPlaylistSheet by remember { mutableStateOf(false) }
@@ -122,8 +134,13 @@ fun PlayerScreen(
     var showNerdStatsSheet by remember { mutableStateOf(false) }
     var showSpeedPitchSheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
+    var showSleepBoostSheet by remember { mutableStateOf(false) }
     var isVideoMode by remember(currentVideoId) { mutableStateOf(false) }
     var isVideoAvailable by remember(currentVideoId) { mutableStateOf(false) }
+    var videoQualityOverride by remember(currentVideoId) { mutableStateOf<Int?>(null) }
+    var showDoubleTapHeart by remember { mutableStateOf(false) }
+
+    val contextForEffects = LocalContext.current
 
     BackHandler(enabled = showLyrics) {
         showLyrics = false
@@ -132,26 +149,51 @@ fun PlayerScreen(
     LaunchedEffect(currentVideoId, isOnline) {
         isVideoMode = false
         isVideoAvailable = false
+        videoQualityOverride = null
         val videoId = currentVideoId
         if (isOnline && !videoId.isNullOrBlank()) {
             val isRealVideo = com.frito.music.data.network.yt.YouTubeRepository.isRealMusicVideo(videoId)
             val available = com.frito.music.data.network.yt.YouTubeRepository.hasVideoTrack(videoId)
             isVideoAvailable = available
-            if (available && isRealVideo) {
+            val shouldAutoStart = com.frito.music.data.preferences.AppBehaviorPreferences.shouldAutoStartVideoCanvas(contextForEffects)
+            if (available && isRealVideo && shouldAutoStart) {
                 isVideoMode = true
             }
         }
     }
 
     val appColors = LocalAppColors.current
+    val playerCustomSpec = com.frito.music.ui.theme.LocalCustomThemeSpec.current
     val haptics = rememberAppHaptics()
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val isDark = appColors.isDark
-    val effectivePrimary = if (isVideoMode) Color.White else appColors.textPrimary
-    val effectiveSecondary = if (isVideoMode) Color.White.copy(alpha = 0.78f) else appColors.textSecondary
-    val overlayPillBg = if (isDark || isVideoMode) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)
-    val overlayPillBorder = if (isDark || isVideoMode) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.06f)
+    val effectivePrimary = when {
+        isVideoMode -> Color.White
+        playerCustomSpec.isFrutigerAero -> Color.White
+        else -> appColors.textPrimary
+    }
+    val effectiveSecondary = when {
+        isVideoMode -> Color.White.copy(alpha = 0.78f)
+        playerCustomSpec.isFrutigerAero -> Color.White.copy(alpha = 0.88f)
+        else -> appColors.textSecondary
+    }
+    val overlayPillBg = when {
+        playerCustomSpec.isLiquidGlass -> Color.White.copy(alpha = 0.17f)
+        playerCustomSpec.isWalkman -> Color(0xCC2C2722)
+        playerCustomSpec.isVaporSunset -> Color(0xBB251044)
+        playerCustomSpec.isFrutigerAero -> Color.White.copy(alpha = 0.34f)
+        isDark || isVideoMode -> Color.White.copy(alpha = 0.08f)
+        else -> Color.Black.copy(alpha = 0.05f)
+    }
+    val overlayPillBorder = when {
+        playerCustomSpec.isLiquidGlass -> Color.White.copy(alpha = 0.52f)
+        playerCustomSpec.isWalkman -> appColors.accent.copy(alpha = 0.45f)
+        playerCustomSpec.isVaporSunset -> appColors.accent.copy(alpha = 0.65f)
+        playerCustomSpec.isFrutigerAero -> Color.White.copy(alpha = 0.88f)
+        isDark || isVideoMode -> Color.White.copy(alpha = 0.14f)
+        else -> Color.Black.copy(alpha = 0.06f)
+    }
 
     val audio = currentAudio ?: return
 
@@ -191,6 +233,7 @@ fun PlayerScreen(
                 playbackSpeed = playbackSpeed,
                 playbackPitch = playbackPitch,
                 albumArtUri = audio.albumUri?.let { ImageUtils.highRes(it) } ?: audio.albumUri,
+                maxHeightOverride = videoQualityOverride,
                 onFallbackToCover = { isVideoMode = false },
                 modifier = Modifier.fillMaxSize()
             )
@@ -227,6 +270,9 @@ fun PlayerScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(appColors.background)
+            )
+            com.frito.music.ui.theme.FritoBackgroundOverlay(
+                spec = com.frito.music.ui.theme.LocalCustomThemeSpec.current
             )
         }
 
@@ -297,8 +343,15 @@ fun PlayerScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
                             .background(
-                                (if (isPlaying) Glassmorphism.emeraldAccent else appColors.accent)
-                                    .copy(alpha = 0.12f)
+                                when {
+                                    playerCustomSpec.isFrutigerAero -> Color.White.copy(alpha = 0.28f)
+                                    playerCustomSpec.isVaporSunset -> appColors.accent.copy(alpha = 0.22f)
+                                    else -> (if (isPlaying) Glassmorphism.emeraldAccent else appColors.accent).copy(alpha = 0.12f)
+                                }
+                            )
+                            .then(
+                                if (playerCustomSpec.isFrutigerAero) Modifier.border(1.dp, Color.White.copy(alpha = 0.72f), RoundedCornerShape(12.dp))
+                                else Modifier
                             )
                             .padding(horizontal = 10.dp, vertical = 3.dp)
                     ) {
@@ -311,12 +364,23 @@ fun PlayerScreen(
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(Glassmorphism.emeraldAccent)
+                                        .background(
+                                            when {
+                                                playerCustomSpec.isFrutigerAero -> Color(0xFF74FF9E)
+                                                playerCustomSpec.isVaporSunset -> Color(0xFF00F0FF)
+                                                else -> Glassmorphism.emeraldAccent
+                                            }
+                                        )
                                 )
                             }
                             Text(
                                 text = "REPRODUCIENDO",
-                                color = if (isPlaying) Glassmorphism.emeraldAccent else appColors.accent,
+                                color = when {
+                                    playerCustomSpec.isFrutigerAero -> Color.White
+                                    playerCustomSpec.isVaporSunset -> Color(0xFFFFD6EE)
+                                    isPlaying -> Glassmorphism.emeraldAccent
+                                    else -> appColors.accent
+                                },
                                 fontSize = 10.sp,
                                 letterSpacing = 1.2.sp,
                                 fontWeight = FontWeight.Bold
@@ -454,49 +518,134 @@ fun PlayerScreen(
                         )
                     }
                 }
+                if (isVideoMode) {
+                    val qualityPillText = when (videoQualityOverride) {
+                        1080 -> "1080p"
+                        720 -> "720p"
+                        480 -> "480p"
+                        else -> {
+                            val pref = com.frito.music.data.preferences.AppBehaviorPreferences.getVideoCanvasQuality(context)
+                            if (pref == com.frito.music.data.preferences.VideoCanvasQuality.AUTO) "AUTO" else "${pref.maxHeight}p"
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
+                            .clickable {
+                                haptics.light()
+                                videoQualityOverride = when (videoQualityOverride) {
+                                    null -> 720
+                                    720 -> 480
+                                    480 -> 1080
+                                    else -> null
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = qualityPillText,
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
 
             if (!isVideoMode) {
-                // Carátula 3D con Scale Punch y Aura Esmeralda Dinámica
+                val customThemeSpec = com.frito.music.ui.theme.LocalCustomThemeSpec.current
+                val secondaryThemeAccent = remember(customThemeSpec.accentSecondaryHex) {
+                    com.frito.music.ui.theme.FritoThemeEngine.parseHexColor(customThemeSpec.accentSecondaryHex, Color(0xFFFFD166))
+                }
+                val isCrtFrame = customThemeSpec.enabled && customThemeSpec.artworkShape == "CRT_MONITOR"
+                val isCyberHexFrame = customThemeSpec.enabled && customThemeSpec.artworkShape == "HEX_TARGET_BRACKETS"
+                val isCassetteFrame = customThemeSpec.enabled && customThemeSpec.artworkShape == "CASSETTE_DECK"
+                val isWin95Frame = customThemeSpec.enabled && customThemeSpec.artworkShape == "WIN95_WINDOW"
+                val isVinylTurntableFrame = customThemeSpec.enabled && customThemeSpec.artworkShape == "VINYL_TURNTABLE"
+                val isVhsChromeSunsetFrame = customThemeSpec.enabled && customThemeSpec.artworkShape == "VHS_CHROME_SUNSET"
+                val isCdJewelCaseFrame = customThemeSpec.enabled && customThemeSpec.artworkShape == "CD_JEWEL_CASE"
+                val artShape: androidx.compose.ui.graphics.Shape = remember(customThemeSpec.enabled, customThemeSpec.artworkShape, customThemeSpec.cardCornerRadiusDp) {
+                    if (!customThemeSpec.enabled) {
+                        RoundedCornerShape(28.dp)
+                    } else {
+                        when (customThemeSpec.artworkShape) {
+                            "CIRCLE_VINYL" -> CircleShape
+                            "SQUARE" -> RoundedCornerShape(6.dp)
+                            "CRT_MONITOR" -> RoundedCornerShape(0.dp)
+                            "HEX_TARGET_BRACKETS" -> com.frito.music.ui.theme.ChamferCutShape(cutPx = 48f)
+                            else -> RoundedCornerShape(customThemeSpec.cardCornerRadiusDp.coerceIn(12, 32).dp)
+                        }
+                    }
+                }
+                val isVinylMode = customThemeSpec.enabled && customThemeSpec.artworkShape == "CIRCLE_VINYL"
+
+                // Carátula 3D con Scale Punch, Gestos (Swipe izq/der + Doble toque Favorito) y Marcos Temáticos
                 val albumArtScale by animateFloatAsState(
                     targetValue = if (isPlaying) 1.0f else 0.92f,
                     animationSpec = AppAnimations.fluidPlayerTween,
                     label = "albumArtScale"
                 )
+                var artDragOffsetX by remember(audio.path) { mutableFloatStateOf(0f) }
+                val animatedDragX by animateFloatAsState(
+                    targetValue = artDragOffsetX,
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+                    label = "artSwipeX"
+                )
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp)
-                        .aspectRatio(1f)
-                        .scale(albumArtScale)
-                        .glowShadow(
-                            color = Color.Black,
-                            alpha = if (isDark) 0.55f else 0.18f,
-                            blurRadius = 40.dp,
-                            offsetY = 18.dp,
-                            shape = RoundedCornerShape(28.dp)
+                LaunchedEffect(showDoubleTapHeart) {
+                    if (showDoubleTapHeart) {
+                        kotlinx.coroutines.delay(650L)
+                        showDoubleTapHeart = false
+                    }
+                }
+
+                val gestureModifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp)
+                    .aspectRatio(1f)
+                    .graphicsLayer {
+                        translationX = animatedDragX
+                        rotationZ = (animatedDragX / 35f).coerceIn(-8f, 8f)
+                    }
+                    .scale(albumArtScale)
+                    .pointerInput(audio.path, isOnline, currentVideoId, isOnlineLiked) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                haptics.medium()
+                                val videoId = currentVideoId
+                                if (isOnline && videoId != null) {
+                                    onlineLibraryViewModel.likeSong(videoId, !isOnlineLiked)
+                                } else {
+                                    viewModel.toggleFavorite()
+                                }
+                                showDoubleTapHeart = true
+                            }
                         )
-                        .then(
-                            if (isPlaying) {
-                                Modifier.glowShadow(
-                                    color = Glassmorphism.emeraldAccent,
-                                    alpha = if (isDark) 0.35f else 0.25f,
-                                    blurRadius = 36.dp,
-                                    spreadRadius = 1.dp,
-                                    offsetY = 8.dp,
-                                    shape = RoundedCornerShape(28.dp)
-                                )
-                            } else Modifier
+                    }
+                    .pointerInput(audio.path) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                val finalOffset = artDragOffsetX
+                                artDragOffsetX = 0f
+                                if (finalOffset < -110f) {
+                                    haptics.medium()
+                                    viewModel.skipNext()
+                                } else if (finalOffset > 110f) {
+                                    haptics.medium()
+                                    viewModel.skipPrevious()
+                                }
+                            },
+                            onDragCancel = { artDragOffsetX = 0f },
+                            onHorizontalDrag = { _, dragAmount ->
+                                artDragOffsetX = (artDragOffsetX + dragAmount).coerceIn(-220f, 220f)
+                            }
                         )
-                        .clip(RoundedCornerShape(28.dp))
-                        .background(appColors.surface)
-                        .border(
-                            width = 1.dp,
-                            color = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f),
-                            shape = RoundedCornerShape(28.dp)
-                        )
-                ) {
+                    }
+
+                val artworkInnerContent: @Composable BoxScope.() -> Unit = {
                     val cover = audio.albumUri?.let { ImageUtils.highRes(it) } ?: audio.albumUri
                     if (!cover.isNullOrBlank()) {
                         AsyncImage(
@@ -529,6 +678,130 @@ fun PlayerScreen(
                                 modifier = Modifier.size(72.dp)
                             )
                         }
+                    }
+
+                    // Centro de disco vinilo cuando el tema personalizado usa estilo CIRCLE_VINYL
+                    if (isVinylMode) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(appColors.background.copy(alpha = 0.92f))
+                                .border(2.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                        )
+                    }
+
+                    // Animación visual al dar doble toque sobre la carátula para Favorito
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showDoubleTapHeart,
+                        enter = androidx.compose.animation.scaleIn(initialScale = 0.4f) + androidx.compose.animation.fadeIn(),
+                        exit = androidx.compose.animation.scaleOut(targetScale = 1.3f) + androidx.compose.animation.fadeOut(),
+                        modifier = Modifier.align(Alignment.Center)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(92.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (favIsActive) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                contentDescription = null,
+                                tint = Glassmorphism.favoritePink,
+                                modifier = Modifier.size(52.dp)
+                            )
+                        }
+                    }
+                }
+
+                when {
+                    isCrtFrame -> {
+                        com.frito.music.ui.theme.FritoCrtMonitorFrame(
+                            accentColor = appColors.accent,
+                            modifier = gestureModifier,
+                            content = artworkInnerContent
+                        )
+                    }
+                    isCyberHexFrame -> {
+                        com.frito.music.ui.theme.FritoCyberHexArtworkFrame(
+                            cyanAccent = appColors.accent,
+                            yellowAccent = secondaryThemeAccent,
+                            modifier = gestureModifier,
+                            content = artworkInnerContent
+                        )
+                    }
+                    isCassetteFrame -> {
+                        com.frito.music.ui.theme.FritoWalkmanCassetteFrame(
+                            isPlaying = isPlaying,
+                            accentColor = appColors.accent,
+                            modifier = gestureModifier,
+                            content = artworkInnerContent
+                        )
+                    }
+                    isWin95Frame -> {
+                        com.frito.music.ui.theme.FritoWin95WindowFrame(
+                            windowTitle = "Reproduciendo.exe",
+                            modifier = gestureModifier,
+                            content = artworkInnerContent
+                        )
+                    }
+                    isVinylTurntableFrame -> {
+                        com.frito.music.ui.theme.FritoLiquidVinylTurntableFrame(
+                            isPlaying = isPlaying,
+                            goldAccent = appColors.accent,
+                            modifier = gestureModifier,
+                            content = artworkInnerContent
+                        )
+                    }
+                    isVhsChromeSunsetFrame -> {
+                        com.frito.music.ui.theme.FritoVhsChromeSunsetFrame(
+                            pinkAccent = appColors.accent,
+                            cyanAccent = secondaryThemeAccent,
+                            isPlaying = isPlaying,
+                            modifier = gestureModifier,
+                            content = artworkInnerContent
+                        )
+                    }
+                    isCdJewelCaseFrame -> {
+                        com.frito.music.ui.theme.FritoCdJewelCaseFrame(
+                            modifier = gestureModifier,
+                            content = artworkInnerContent
+                        )
+                    }
+                    else -> {
+                        Box(
+                            modifier = gestureModifier
+                                .glowShadow(
+                                    color = Color.Black,
+                                    alpha = if (isDark) 0.55f else 0.18f,
+                                    blurRadius = 40.dp,
+                                    offsetY = 18.dp,
+                                    shape = artShape
+                                )
+                                .then(
+                                    if (isPlaying) {
+                                        Modifier.glowShadow(
+                                            color = if (customThemeSpec.enabled) appColors.accent else Glassmorphism.emeraldAccent,
+                                            alpha = if (isDark) 0.35f else 0.25f,
+                                            blurRadius = 36.dp,
+                                            spreadRadius = 1.dp,
+                                            offsetY = 8.dp,
+                                            shape = artShape
+                                        )
+                                    } else Modifier
+                                )
+                                .clip(artShape)
+                                .background(appColors.surface)
+                                .border(
+                                    width = if (isVinylMode) 2.5.dp else 1.dp,
+                                    color = if (isDark) Color.White.copy(alpha = if (isVinylMode) 0.22f else 0.12f)
+                                            else Color.Black.copy(alpha = 0.08f),
+                                    shape = artShape
+                                ),
+                            content = artworkInnerContent
+                        )
                     }
                 }
             } else {
@@ -681,7 +954,13 @@ fun PlayerScreen(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            // Controles Principales de Reproducción
+            // Controles Principales de Reproducción (adaptados a tema: Glass, Arcade 16-Bit o Cyberpunk Hex)
+            val controlsThemeSpec = com.frito.music.ui.theme.LocalCustomThemeSpec.current
+            val controlsSecondaryAccent = remember(controlsThemeSpec.accentSecondaryHex) {
+                com.frito.music.ui.theme.FritoThemeEngine.parseHexColor(controlsThemeSpec.accentSecondaryHex, Color(0xFFFFD166))
+            }
+            val activeControlAccent = if (controlsThemeSpec.enabled) appColors.accent else Glassmorphism.emeraldAccent
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -695,14 +974,14 @@ fun PlayerScreen(
                         .size(44.dp)
                         .clip(CircleShape)
                         .background(
-                            if (shuffleModeEnabled) Glassmorphism.emeraldAccent.copy(alpha = 0.18f)
+                            if (shuffleModeEnabled) activeControlAccent.copy(alpha = 0.18f)
                             else Color.Transparent
                         )
                         .then(
                             if (shuffleModeEnabled) {
                                 Modifier.border(
                                     width = 1.dp,
-                                    color = Glassmorphism.emeraldAccent.copy(alpha = 0.45f),
+                                    color = activeControlAccent.copy(alpha = 0.45f),
                                     shape = CircleShape
                                 )
                             } else Modifier
@@ -716,108 +995,406 @@ fun PlayerScreen(
                     Icon(
                         imageVector = Icons.Rounded.Shuffle,
                         contentDescription = "Aleatorio",
-                        tint = if (shuffleModeEnabled) Glassmorphism.emeraldAccent else effectiveSecondary,
+                        tint = if (shuffleModeEnabled) activeControlAccent else effectiveSecondary,
                         modifier = Modifier.size(22.dp)
                     )
                 }
 
                 // Anterior
-                Box(
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .background(overlayPillBg)
-                        .border(
-                            width = 1.dp,
-                            color = overlayPillBorder,
-                            shape = CircleShape
-                        )
-                        .clickable {
-                            haptics.light()
-                            viewModel.skipPrevious()
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.SkipPrevious,
-                        contentDescription = "Anterior",
-                        tint = effectivePrimary,
-                        modifier = Modifier.size(30.dp)
-                    )
+                when {
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "ARCADE_BEVEL" -> {
+                        com.frito.music.ui.theme.FritoArcadeBevelButton(
+                            containerColor = appColors.accent,
+                            sizeDp = 52.dp,
+                            onClick = {
+                                haptics.light()
+                                viewModel.skipPrevious()
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipPrevious,
+                                contentDescription = "Anterior",
+                                tint = Color(0xFF101018),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "HEX_GLOW" -> {
+                        val cyberBtnShape = remember { com.frito.music.ui.theme.ChamferCutShape(cutPx = 14f) }
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(cyberBtnShape)
+                                .background(Color(0xFF0E1525))
+                                .border(1.2.dp, appColors.accent.copy(alpha = 0.65f), cyberBtnShape)
+                                .clickable {
+                                    haptics.light()
+                                    viewModel.skipPrevious()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipPrevious,
+                                contentDescription = "Anterior",
+                                tint = appColors.accent,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "METAL_DECK" -> {
+                        com.frito.music.ui.theme.FritoWalkmanMetalButton(
+                            accentColor = appColors.accent,
+                            isPrimary = false,
+                            sizeDp = 52.dp,
+                            onClick = { haptics.light(); viewModel.skipPrevious() }
+                        ) {
+                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Anterior", tint = Color(0xFFE7DFD5), modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "WIN95_BEVEL" -> {
+                        com.frito.music.ui.theme.FritoWin95BevelButton(
+                            sizeDp = 50.dp,
+                            onClick = { haptics.light(); viewModel.skipPrevious() }
+                        ) {
+                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Anterior", tint = Color.Black, modifier = Modifier.size(26.dp))
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "LIQUID_GLASS_ORB" -> {
+                        com.frito.music.ui.theme.FritoLiquidGlassOrbButton(
+                            goldAccent = appColors.accent,
+                            isPrimary = false,
+                            sizeDp = 54.dp,
+                            onClick = { haptics.light(); viewModel.skipPrevious() }
+                        ) {
+                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Anterior", tint = Color.White, modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "VAPOR_CHROME_RING" -> {
+                        com.frito.music.ui.theme.FritoVaporChromeRingButton(
+                            pinkAccent = appColors.accent,
+                            cyanAccent = controlsSecondaryAccent,
+                            isPrimary = false,
+                            sizeDp = 54.dp,
+                            onClick = { haptics.light(); viewModel.skipPrevious() }
+                        ) {
+                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Anterior", tint = Color.White, modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "FRUTIGER_AQUA_ORB" -> {
+                        com.frito.music.ui.theme.FritoFrutigerAquaOrbButton(
+                            isPrimary = false,
+                            sizeDp = 54.dp,
+                            onClick = { haptics.light(); viewModel.skipPrevious() }
+                        ) {
+                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Anterior", tint = Color(0xFF074263), modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(overlayPillBg)
+                                .border(
+                                    width = 1.dp,
+                                    color = overlayPillBorder,
+                                    shape = CircleShape
+                                )
+                                .clickable {
+                                    haptics.light()
+                                    viewModel.skipPrevious()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipPrevious,
+                                contentDescription = "Anterior",
+                                tint = effectivePrimary,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                    }
                 }
 
-                // Botón Play / Pause Central con Gradiente Esmeralda y Resplandor Difuso
-                val playInteractionSource = remember { MutableInteractionSource() }
-                val isPlayPressed by playInteractionSource.collectIsPressedAsState()
-                val playButtonScale by animateFloatAsState(
-                    targetValue = if (isPlayPressed) 0.92f else 1f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessHigh
-                    ),
-                    label = "playScale"
-                )
-
-                Box(
-                    modifier = Modifier
-                        .size(76.dp)
-                        .scale(playButtonScale)
-                        .glowShadow(
-                            color = Glassmorphism.emeraldGradientStart,
-                            alpha = 0.42f,
-                            blurRadius = 24.dp,
-                            offsetY = 8.dp,
-                            shape = CircleShape
-                        )
-                        .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(
-                                    Glassmorphism.emeraldGradientStart,
-                                    Glassmorphism.emeraldGradientEnd
-                                )
-                            )
-                        )
-                        .clickable(
-                            interactionSource = playInteractionSource,
-                            indication = null
+                // Botón Play / Pause Central
+                when {
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "ARCADE_BEVEL" -> {
+                        com.frito.music.ui.theme.FritoArcadeBevelButton(
+                            containerColor = appColors.accent,
+                            sizeDp = 76.dp,
+                            onClick = {
+                                haptics.medium()
+                                viewModel.playPause()
+                            }
                         ) {
-                            haptics.medium()
-                            viewModel.playPause()
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = "Play/Pausa",
-                        tint = Color.White,
-                        modifier = Modifier.size(42.dp)
-                    )
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pausa",
+                                tint = Color(0xFF101018),
+                                modifier = Modifier.size(40.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "HEX_GLOW" -> {
+                        com.frito.music.ui.theme.FritoCyberHexButton(
+                            cyanAccent = appColors.accent,
+                            yellowAccent = controlsSecondaryAccent,
+                            sizeDp = 78.dp,
+                            onClick = {
+                                haptics.medium()
+                                viewModel.playPause()
+                            }
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pausa",
+                                tint = appColors.accent,
+                                modifier = Modifier.size(40.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "METAL_DECK" -> {
+                        com.frito.music.ui.theme.FritoWalkmanMetalButton(
+                            accentColor = appColors.accent,
+                            isPrimary = true,
+                            sizeDp = 76.dp,
+                            onClick = { haptics.medium(); viewModel.playPause() }
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pausa",
+                                tint = appColors.accent,
+                                modifier = Modifier.size(40.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "WIN95_BEVEL" -> {
+                        com.frito.music.ui.theme.FritoWin95BevelButton(
+                            sizeDp = 72.dp,
+                            onClick = { haptics.medium(); viewModel.playPause() }
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pausa",
+                                tint = Color(0xFF000080),
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "LIQUID_GLASS_ORB" -> {
+                        com.frito.music.ui.theme.FritoLiquidGlassOrbButton(
+                            goldAccent = appColors.accent,
+                            isPrimary = true,
+                            sizeDp = 78.dp,
+                            onClick = { haptics.medium(); viewModel.playPause() }
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pausa",
+                                tint = appColors.accent,
+                                modifier = Modifier.size(42.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "VAPOR_CHROME_RING" -> {
+                        com.frito.music.ui.theme.FritoVaporChromeRingButton(
+                            pinkAccent = appColors.accent,
+                            cyanAccent = controlsSecondaryAccent,
+                            isPrimary = true,
+                            sizeDp = 80.dp,
+                            onClick = { haptics.medium(); viewModel.playPause() }
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pausa",
+                                tint = Color.White,
+                                modifier = Modifier.size(42.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "FRUTIGER_AQUA_ORB" -> {
+                        com.frito.music.ui.theme.FritoFrutigerAquaOrbButton(
+                            isPrimary = true,
+                            sizeDp = 82.dp,
+                            onClick = { haptics.medium(); viewModel.playPause() }
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pausa",
+                                tint = Color.White,
+                                modifier = Modifier.size(44.dp)
+                            )
+                        }
+                    }
+                    else -> {
+                        val playInteractionSource = remember { MutableInteractionSource() }
+                        val isPlayPressed by playInteractionSource.collectIsPressedAsState()
+                        val playButtonScale by animateFloatAsState(
+                            targetValue = if (isPlayPressed) 0.92f else 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessHigh
+                            ),
+                            label = "playScale"
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .size(76.dp)
+                                .scale(playButtonScale)
+                                .glowShadow(
+                                    color = if (controlsThemeSpec.enabled) appColors.accent else Glassmorphism.emeraldGradientStart,
+                                    alpha = 0.42f,
+                                    blurRadius = 24.dp,
+                                    offsetY = 8.dp,
+                                    shape = CircleShape
+                                )
+                                .clip(CircleShape)
+                                .background(
+                                    if (controlsThemeSpec.enabled) {
+                                        Brush.linearGradient(listOf(appColors.accent, appColors.accent.copy(alpha = 0.85f)))
+                                    } else {
+                                        Brush.linearGradient(
+                                            colors = listOf(
+                                                Glassmorphism.emeraldGradientStart,
+                                                Glassmorphism.emeraldGradientEnd
+                                            )
+                                        )
+                                    }
+                                )
+                                .clickable(
+                                    interactionSource = playInteractionSource,
+                                    indication = null
+                                ) {
+                                    haptics.medium()
+                                    viewModel.playPause()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pausa",
+                                tint = Color.White,
+                                modifier = Modifier.size(42.dp)
+                            )
+                        }
+                    }
                 }
 
                 // Siguiente
-                Box(
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .background(overlayPillBg)
-                        .border(
-                            width = 1.dp,
-                            color = overlayPillBorder,
-                            shape = CircleShape
-                        )
-                        .clickable {
-                            haptics.light()
-                            viewModel.skipNext()
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.SkipNext,
-                        contentDescription = "Siguiente",
-                        tint = effectivePrimary,
-                        modifier = Modifier.size(30.dp)
-                    )
+                when {
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "ARCADE_BEVEL" -> {
+                        com.frito.music.ui.theme.FritoArcadeBevelButton(
+                            containerColor = controlsSecondaryAccent,
+                            sizeDp = 52.dp,
+                            onClick = {
+                                haptics.light()
+                                viewModel.skipNext()
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipNext,
+                                contentDescription = "Siguiente",
+                                tint = Color(0xFF101018),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "HEX_GLOW" -> {
+                        val cyberBtnShape = remember { com.frito.music.ui.theme.ChamferCutShape(cutPx = 14f) }
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(cyberBtnShape)
+                                .background(Color(0xFF0E1525))
+                                .border(1.2.dp, controlsSecondaryAccent.copy(alpha = 0.65f), cyberBtnShape)
+                                .clickable {
+                                    haptics.light()
+                                    viewModel.skipNext()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipNext,
+                                contentDescription = "Siguiente",
+                                tint = controlsSecondaryAccent,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "METAL_DECK" -> {
+                        com.frito.music.ui.theme.FritoWalkmanMetalButton(
+                            accentColor = appColors.accent,
+                            isPrimary = false,
+                            sizeDp = 52.dp,
+                            onClick = { haptics.light(); viewModel.skipNext() }
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "Siguiente", tint = Color(0xFFE7DFD5), modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "WIN95_BEVEL" -> {
+                        com.frito.music.ui.theme.FritoWin95BevelButton(
+                            sizeDp = 50.dp,
+                            onClick = { haptics.light(); viewModel.skipNext() }
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "Siguiente", tint = Color.Black, modifier = Modifier.size(26.dp))
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "LIQUID_GLASS_ORB" -> {
+                        com.frito.music.ui.theme.FritoLiquidGlassOrbButton(
+                            goldAccent = appColors.accent,
+                            isPrimary = false,
+                            sizeDp = 54.dp,
+                            onClick = { haptics.light(); viewModel.skipNext() }
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "Siguiente", tint = Color.White, modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "VAPOR_CHROME_RING" -> {
+                        com.frito.music.ui.theme.FritoVaporChromeRingButton(
+                            pinkAccent = appColors.accent,
+                            cyanAccent = controlsSecondaryAccent,
+                            isPrimary = false,
+                            sizeDp = 54.dp,
+                            onClick = { haptics.light(); viewModel.skipNext() }
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "Siguiente", tint = Color.White, modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    controlsThemeSpec.enabled && controlsThemeSpec.buttonStyle == "FRUTIGER_AQUA_ORB" -> {
+                        com.frito.music.ui.theme.FritoFrutigerAquaOrbButton(
+                            isPrimary = false,
+                            sizeDp = 54.dp,
+                            onClick = { haptics.light(); viewModel.skipNext() }
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "Siguiente", tint = Color(0xFF074263), modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(overlayPillBg)
+                                .border(
+                                    width = 1.dp,
+                                    color = overlayPillBorder,
+                                    shape = CircleShape
+                                )
+                                .clickable {
+                                    haptics.light()
+                                    viewModel.skipNext()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipNext,
+                                contentDescription = "Siguiente",
+                                tint = effectivePrimary,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                    }
                 }
 
                 // Repetir
@@ -829,14 +1406,14 @@ fun PlayerScreen(
                         .size(44.dp)
                         .clip(CircleShape)
                         .background(
-                            if (isRepeatActive) Glassmorphism.emeraldAccent.copy(alpha = 0.18f)
+                            if (isRepeatActive) activeControlAccent.copy(alpha = 0.18f)
                             else Color.Transparent
                         )
                         .then(
                             if (isRepeatActive) {
                                 Modifier.border(
                                     width = 1.dp,
-                                    color = Glassmorphism.emeraldAccent.copy(alpha = 0.45f),
+                                    color = activeControlAccent.copy(alpha = 0.45f),
                                     shape = CircleShape
                                 )
                             } else Modifier
@@ -850,7 +1427,7 @@ fun PlayerScreen(
                     Icon(
                         imageVector = repeatIcon,
                         contentDescription = "Repetir",
-                        tint = if (isRepeatActive) Glassmorphism.emeraldAccent else effectiveSecondary,
+                        tint = if (isRepeatActive) activeControlAccent else effectiveSecondary,
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -858,12 +1435,13 @@ fun PlayerScreen(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            // Botones Cápsula de Cristal: Velocidad & Tono + Letra + Lista
+            // Botones Cápsula de Cristal: Velocidad & Tono + Letra + Lista + Sueño/Boost (siempre visibles y sin recorte)
             Row(
                 modifier = Modifier
                     .padding(bottom = 12.dp)
-                    .fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // 1. Botón Velocidad y Tono (Estilo Musicolet)
@@ -872,42 +1450,42 @@ fun PlayerScreen(
                         .glowShadow(
                             color = Color.Black,
                             alpha = if (isDark) 0.30f else 0.12f,
-                            blurRadius = 16.dp,
+                            blurRadius = 14.dp,
                             offsetY = 4.dp,
-                            shape = RoundedCornerShape(24.dp)
+                            shape = RoundedCornerShape(22.dp)
                         )
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(22.dp))
                         .background(
                             if (playbackSpeed != 1.0f || playbackPitch != 1.0f)
                                 Glassmorphism.emeraldAccent.copy(alpha = 0.18f)
-                            else Color.White.copy(alpha = 0.08f)
+                            else overlayPillBg
                         )
                         .border(
                             width = 1.dp,
                             color = if (playbackSpeed != 1.0f || playbackPitch != 1.0f)
                                 Glassmorphism.emeraldAccent.copy(alpha = 0.40f)
-                            else Color.White.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(24.dp)
+                            else overlayPillBorder,
+                            shape = RoundedCornerShape(22.dp)
                         )
                         .clickable {
                             haptics.light()
                             showSpeedPitchSheet = true
                         }
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(20.dp)
+                                .size(19.dp)
                                 .clip(CircleShape)
                                 .background(
                                     if (playbackSpeed != 1.0f || playbackPitch != 1.0f)
                                         Glassmorphism.emeraldAccent.copy(alpha = 0.25f)
-                                    else Color(0xFF3B82F6).copy(alpha = 0.20f)
+                                    else Color(0xFF3B82F6).copy(alpha = 0.22f)
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
@@ -917,15 +1495,16 @@ fun PlayerScreen(
                                 tint = if (playbackSpeed != 1.0f || playbackPitch != 1.0f)
                                     Glassmorphism.emeraldAccent
                                 else Color(0xFF60A5FA),
-                                modifier = Modifier.size(13.dp)
+                                modifier = Modifier.size(12.dp)
                             )
                         }
                         Text(
                             text = String.format(java.util.Locale.US, "%.2fx", playbackSpeed),
                             color = effectivePrimary,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.2).sp
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -936,54 +1515,49 @@ fun PlayerScreen(
                         .glowShadow(
                             color = Color.Black,
                             alpha = if (isDark) 0.30f else 0.12f,
-                            blurRadius = 16.dp,
+                            blurRadius = 14.dp,
                             offsetY = 4.dp,
-                            shape = RoundedCornerShape(24.dp)
+                            shape = RoundedCornerShape(22.dp)
                         )
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(22.dp))
                         .background(overlayPillBg)
                         .border(
                             width = 1.dp,
                             color = overlayPillBorder,
-                            shape = RoundedCornerShape(24.dp)
+                            shape = RoundedCornerShape(22.dp)
                         )
                         .clickable {
                             haptics.light()
                             showLyrics = true
                         }
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(20.dp)
+                                .size(19.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF10B981).copy(alpha = 0.20f)),
+                                .background(Color(0xFF10B981).copy(alpha = 0.22f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Lyrics,
                                 contentDescription = null,
                                 tint = Color(0xFF10B981),
-                                modifier = Modifier.size(13.dp)
+                                modifier = Modifier.size(12.dp)
                             )
                         }
                         Text(
                             text = "Letra",
                             color = effectivePrimary,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.2).sp
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowUp,
-                            contentDescription = null,
-                            tint = effectiveSecondary.copy(alpha = 0.8f),
-                            modifier = Modifier.size(16.dp)
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -994,11 +1568,11 @@ fun PlayerScreen(
                         .glowShadow(
                             color = Color.Black,
                             alpha = if (isDark) 0.30f else 0.12f,
-                            blurRadius = 16.dp,
+                            blurRadius = 14.dp,
                             offsetY = 4.dp,
-                            shape = RoundedCornerShape(24.dp)
+                            shape = RoundedCornerShape(22.dp)
                         )
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(22.dp))
                         .background(
                             if (showQueueSheet) Glassmorphism.emeraldAccent.copy(alpha = 0.18f)
                             else overlayPillBg
@@ -1007,55 +1581,119 @@ fun PlayerScreen(
                             width = 1.dp,
                             color = if (showQueueSheet) Glassmorphism.emeraldAccent.copy(alpha = 0.40f)
                             else overlayPillBorder,
-                            shape = RoundedCornerShape(24.dp)
+                            shape = RoundedCornerShape(22.dp)
                         )
                         .clickable {
                             haptics.light()
                             showQueueSheet = true
                         }
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(20.dp)
+                                .size(19.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF8B5CF6).copy(alpha = 0.20f)),
+                                .background(Color(0xFF8B5CF6).copy(alpha = 0.22f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.QueueMusic,
                                 contentDescription = null,
                                 tint = Color(0xFFA78BFA),
-                                modifier = Modifier.size(13.dp)
+                                modifier = Modifier.size(12.dp)
                             )
                         }
                         Text(
                             text = "Lista",
                             color = effectivePrimary,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.2).sp
+                            maxLines = 1,
+                            softWrap = false
                         )
                         if (currentQueue.isNotEmpty()) {
                             Box(
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(appColors.accent.copy(alpha = 0.25f))
-                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
                             ) {
                                 Text(
                                     text = "${currentQueue.size}",
                                     color = appColors.accent,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
+                    }
+                }
+
+                // 4. Botón Rápido: Temporizador de apagado + Sobrevolumen (100%–200%)
+                val hasTimerOrBoost = sleepRemainingMs > 0L || sleepStopAfterCurrent || boostPercent > 100
+                Box(
+                    modifier = Modifier
+                        .glowShadow(
+                            color = Color.Black,
+                            alpha = if (isDark) 0.30f else 0.12f,
+                            blurRadius = 14.dp,
+                            offsetY = 4.dp,
+                            shape = RoundedCornerShape(22.dp)
+                        )
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(
+                            if (hasTimerOrBoost) appColors.accent.copy(alpha = 0.20f)
+                            else overlayPillBg
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (hasTimerOrBoost) appColors.accent.copy(alpha = 0.50f) else overlayPillBorder,
+                            shape = RoundedCornerShape(22.dp)
+                        )
+                        .clickable {
+                            haptics.light()
+                            showSleepBoostSheet = true
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(19.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFF59E0B).copy(alpha = 0.22f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bedtime,
+                                contentDescription = "Temporizador y Sobrevolumen",
+                                tint = if (hasTimerOrBoost) appColors.accent else Color(0xFFFBBF24),
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                        Text(
+                            text = when {
+                                sleepRemainingMs > 0L -> formatDuration(sleepRemainingMs)
+                                boostPercent > 100 -> "$boostPercent%"
+                                else -> "Boost"
+                            },
+                            color = if (hasTimerOrBoost) appColors.accent else effectivePrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }
@@ -1179,7 +1817,7 @@ fun PlayerScreen(
             )
         }
 
-        // Bottom Sheet: Cola de Reproducción ("Lista")
+        // Bottom Sheet: Cola de Reproducción ("Lista") interactiva
         if (showQueueSheet) {
             PlayerQueueSheet(
                 currentQueue = currentQueue,
@@ -1188,7 +1826,28 @@ fun PlayerScreen(
                 appColors = appColors,
                 haptics = haptics,
                 onDismiss = { showQueueSheet = false },
-                onPlayIndex = { index -> viewModel.playQueueIndex(index) }
+                onPlayIndex = { index -> viewModel.playQueueIndex(index) },
+                autoplayEnabled = autoplayEnabled,
+                onToggleAutoplay = { viewModel.toggleAutoplay() },
+                onMoveItem = { from, to -> viewModel.moveQueueItem(from, to) },
+                onRemoveItem = { idx -> viewModel.removeQueueItem(idx) }
+            )
+        }
+
+        // Bottom Sheet: Temporizador de apagado + Sobrevolumen rápido
+        if (showSleepBoostSheet) {
+            PlayerSleepTimerAndBoostSheet(
+                sleepRemainingMs = sleepRemainingMs,
+                stopAfterCurrent = sleepStopAfterCurrent,
+                boostPercent = boostPercent,
+                extendedBoostUnlocked = extendedBoostUnlocked,
+                appColors = appColors,
+                onStartSleepMinutes = { mins -> viewModel.startSleepTimer(mins) },
+                onSetStopAfterCurrent = { viewModel.setSleepStopAfterCurrent() },
+                onCancelSleep = { viewModel.cancelSleepTimer() },
+                onBoostChange = { pct -> viewModel.equalizerManager.setBoostPercent(pct) },
+                onToggleExtendedBoost = { unlocked -> viewModel.equalizerManager.setExtendedBoostUnlocked(unlocked) },
+                onDismiss = { showSleepBoostSheet = false }
             )
         }
     }
