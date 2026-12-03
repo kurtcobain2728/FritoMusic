@@ -6,6 +6,7 @@
 
 **Reproductor musical híbrido Offline & Streaming para Android, construido con Kotlin, Jetpack Compose y Media3 ExoPlayer.**
 
+[![Version](https://img.shields.io/badge/Version-v1.0.0-1DB954?style=for-the-badge)](https://github.com/kurtcobain2728/FritoMusic/releases)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.3.10-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![Media3](https://img.shields.io/badge/Media3%20ExoPlayer-1.2.1-1DB954?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com/media/media3)

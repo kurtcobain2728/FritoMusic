@@ -106,6 +106,7 @@ Browse by folders, albums, artists, and local playlists with offline resilience,
 
 ## 4. Metadatos y Configuración en Play Console
 
+- **Versión configurada para el AAB:** `versionName = "1.0.0"` (`v1.0.0`), `versionCode = 1` *(centralizada en `gradle.properties`; recuerda incrementar `APP_VERSION_CODE` en +1 cada vez que subas una nueva compilación a Play Console)*.
 - **Categoría:** `Música y audio` (`Music & Audio`)
 - **Etiquetas sugeridas (hasta 5):** `Reproductor de música`, `Música sin conexión`, `Reproductor de audio`, `Ecualizador`, `Letras`
 - **Clasificación de contenido (IARC):** `Para todo público` / `PEGI 3` *(solo marca que el usuario puede reproducir/buscar contenido multimedia externo si aplica)*
