@@ -242,7 +242,7 @@ class MusicService : MediaSessionService() {
         PlayerCacheHolder.cache = cache
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(60_000, 180_000, 500, 1_000)
+            .setBufferDurationsMs(60_000, 180_000, 300, 1_000)
             .setTargetBufferBytes(12 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
@@ -283,6 +283,7 @@ class MusicService : MediaSessionService() {
                     }
                     startCrossfadeMonitoring(player)
                     startNextTrackPreloadMonitor(player)
+                    startEarlyNextTrackWarmup(player)
                     if (_sleepTimerRemainingMs.value > 0L && sleepTimerJob?.isActive != true) {
                         startSleepCountdown()
                     }
@@ -290,6 +291,7 @@ class MusicService : MediaSessionService() {
                     if (!player.playWhenReady && !isPerformingHandover) {
                         crossfadeJob?.cancel()
                         preloadMonitorJob?.cancel()
+                        earlyWarmJob?.cancel()
                         cancelCrossfade(player)
                     }
                 }
@@ -315,6 +317,10 @@ class MusicService : MediaSessionService() {
                 if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                     serviceRecoveryAttempts.clear()
                     preloadedNextMediaId = null
+                    earlyWarmedNextMediaId = null
+                }
+                if (player.isPlaying) {
+                    startEarlyNextTrackWarmup(player)
                 }
                 if (_sleepStopAfterCurrent.value && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                     _sleepStopAfterCurrent.value = false
@@ -353,11 +359,13 @@ class MusicService : MediaSessionService() {
     private var activeFadeJob: Job? = null
     private var serviceRecoveryJob: Job? = null
     private var preloadMonitorJob: Job? = null
+    private var earlyWarmJob: Job? = null
     private var nextTrackCacheJob: Job? = null
     private var autoplayJob: Job? = null
     private var sleepTimerJob: Job? = null
     private val serviceRecoveryAttempts = mutableMapOf<String, Int>()
     private var preloadedNextMediaId: String? = null
+    private var earlyWarmedNextMediaId: String? = null
     private var lastAutoplaySeedVideoId: String? = null
     private var fadePlayer: ExoPlayer? = null
     private var isCrossfading = false
@@ -410,6 +418,79 @@ class MusicService : MediaSessionService() {
         }
     }
 
+    private fun replaceLazyMediaItemUri(
+        player: ExoPlayer,
+        nextIndex: Int,
+        expectedMediaId: String,
+        videoId: String,
+        resolvedUrl: String
+    ) {
+        if (nextIndex !in 0 until player.mediaItemCount || player.currentMediaItemIndex == nextIndex) {
+            return
+        }
+        val currentAtNext = player.getMediaItemAt(nextIndex)
+        if (currentAtNext.mediaId != expectedMediaId) return
+
+        val updatedExtras = android.os.Bundle(currentAtNext.mediaMetadata.extras ?: android.os.Bundle()).apply {
+            putString("path", resolvedUrl)
+            putString("videoId", videoId)
+        }
+        val updatedMeta = currentAtNext.mediaMetadata.buildUpon()
+            .setExtras(updatedExtras)
+            .build()
+        player.replaceMediaItem(
+            nextIndex,
+            currentAtNext.buildUpon()
+                .setUri(Uri.parse(resolvedUrl))
+                .setMediaMetadata(updatedMeta)
+                .setCustomCacheKey(videoId)
+                .build()
+        )
+    }
+
+    /**
+     * Pre-resolución temprana SOLO de URL del siguiente tema (1.5 s después de arrancar):
+     * deja la URL real ya lista en el MediaItem sin escribir fragmentos parciales en caché.
+     */
+    private fun startEarlyNextTrackWarmup(player: ExoPlayer) {
+        earlyWarmJob?.cancel()
+        earlyWarmJob = serviceScope.launch {
+            delay(1_500L)
+            if (!player.isPlaying) return@launch
+            val nextIndex = player.nextMediaItemIndex
+            if (nextIndex == C.INDEX_UNSET || nextIndex !in 0 until player.mediaItemCount) return@launch
+            val nextItem = player.getMediaItemAt(nextIndex)
+            if (earlyWarmedNextMediaId == nextItem.mediaId) return@launch
+            val nextUri = nextItem.localConfiguration?.uri ?: return@launch
+            if (nextUri.scheme != LAZY_STREAM_SCHEME) {
+                earlyWarmedNextMediaId = nextItem.mediaId
+                return@launch
+            }
+            val videoId = nextItem.mediaMetadata.extras?.getString("videoId")
+                ?: nextItem.localConfiguration?.customCacheKey
+                ?: nextUri.host
+                ?: return@launch
+            if (videoId.isBlank()) return@launch
+
+            earlyWarmedNextMediaId = nextItem.mediaId
+            val title = nextItem.mediaMetadata.title?.toString().orEmpty()
+            val artist = nextItem.mediaMetadata.artist?.toString().orEmpty()
+            val expectedDurationMs = nextItem.mediaMetadata.extras?.getLong("durationMs") ?: 0L
+            val expectedMediaId = nextItem.mediaId
+
+            val resolvedUrl = withContext(Dispatchers.IO) {
+                withTimeoutOrNull(14_000L) {
+                    YouTubeRepository.getStreamUrl(videoId).getOrNull()
+                        ?: OnlineQualityResolver.resolveAlternativesOnly(this@MusicService, title, artist)?.streamUrl
+                        ?: YouTubeRepository.resolveAlternateYouTubeStream(videoId, title, artist, expectedDurationMs).getOrNull()
+                }
+            }
+            if (!resolvedUrl.isNullOrBlank()) {
+                replaceLazyMediaItemUri(player, nextIndex, expectedMediaId, videoId, resolvedUrl)
+            }
+        }
+    }
+
     private fun launchNextTrackPrefetch(player: ExoPlayer, nextIndex: Int, nextItem: MediaItem) {
         val nextUri = nextItem.localConfiguration?.uri ?: return
         val uriStr = nextUri.toString()
@@ -445,28 +526,7 @@ class MusicService : MediaSessionService() {
             // 1. Si era fritostream://, actualizar su MediaItem con la URL HTTPS real sin tocar la pista activa
             if (nextUri.scheme == LAZY_STREAM_SCHEME) {
                 withContext(Dispatchers.Main) {
-                    if (nextIndex in 0 until player.mediaItemCount &&
-                        player.currentMediaItemIndex != nextIndex
-                    ) {
-                        val currentAtNext = player.getMediaItemAt(nextIndex)
-                        if (currentAtNext.mediaId == expectedMediaId) {
-                            val updatedExtras = android.os.Bundle(currentAtNext.mediaMetadata.extras ?: android.os.Bundle()).apply {
-                                putString("path", resolvedUrl)
-                                putString("videoId", videoId)
-                            }
-                            val updatedMeta = currentAtNext.mediaMetadata.buildUpon()
-                                .setExtras(updatedExtras)
-                                .build()
-                            player.replaceMediaItem(
-                                nextIndex,
-                                currentAtNext.buildUpon()
-                                    .setUri(Uri.parse(resolvedUrl))
-                                    .setMediaMetadata(updatedMeta)
-                                    .setCustomCacheKey(videoId)
-                                    .build()
-                            )
-                        }
-                    }
+                    replaceLazyMediaItemUri(player, nextIndex, expectedMediaId, videoId, resolvedUrl)
                 }
             }
 
@@ -1000,6 +1060,7 @@ class MusicService : MediaSessionService() {
         activeInstance = null
         serviceRecoveryJob?.cancel()
         preloadMonitorJob?.cancel()
+        earlyWarmJob?.cancel()
         nextTrackCacheJob?.cancel()
         autoplayJob?.cancel()
         sleepTimerJob?.cancel()

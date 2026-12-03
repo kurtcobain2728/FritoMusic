@@ -2,6 +2,7 @@ package com.frito.music.data.network.yt
 
 import com.music.innertube.YouTube
 import com.music.innertube.models.IpVersion
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import java.io.IOException
@@ -12,6 +13,8 @@ import java.net.Proxy
 import java.net.ProxySelector
 import java.net.SocketAddress
 import java.net.URI
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -24,22 +27,52 @@ import java.util.concurrent.TimeUnit
  */
 object PlaybackHttpClient {
 
+    private data class CachedDns(val addresses: List<InetAddress>, val expiresAtMs: Long)
+
+    private const val DNS_CACHE_TTL_MS = 3 * 60 * 1000L
+    private const val MAX_DNS_CACHE_ENTRIES = 128
+    private val dnsCache = ConcurrentHashMap<String, CachedDns>()
+
+    private fun lookupCachedDns(hostname: String): List<InetAddress> {
+        val key = hostname.lowercase(Locale.US)
+        val now = System.currentTimeMillis()
+        val cached = dnsCache[key]
+        val rawAddresses = if (cached != null && now < cached.expiresAtMs) {
+            cached.addresses
+        } else {
+            val resolved = Dns.SYSTEM.lookup(hostname)
+            if (resolved.isNotEmpty()) {
+                if (dnsCache.size >= MAX_DNS_CACHE_ENTRIES && !dnsCache.containsKey(key)) {
+                    val iter = dnsCache.keys.iterator()
+                    var removed = 0
+                    while (iter.hasNext() && removed < 16) {
+                        iter.next()
+                        iter.remove()
+                        removed++
+                    }
+                }
+                dnsCache[key] = CachedDns(resolved, now + DNS_CACHE_TTL_MS)
+            }
+            resolved
+        }
+        return when (YouTube.ipVersion) {
+            IpVersion.IPV4 -> rawAddresses.filter { it is Inet4Address }.ifEmpty { rawAddresses }
+            IpVersion.IPV6 -> rawAddresses.filter { it is Inet6Address }.ifEmpty { rawAddresses }
+            IpVersion.AUTO -> rawAddresses
+        }
+    }
+
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
             .dns(object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> {
-                    val addresses = Dns.SYSTEM.lookup(hostname)
-                    return when (YouTube.ipVersion) {
-                        IpVersion.IPV4 -> addresses.filter { it is Inet4Address }.ifEmpty { addresses }
-                        IpVersion.IPV6 -> addresses.filter { it is Inet6Address }.ifEmpty { addresses }
-                        IpVersion.AUTO -> addresses
-                    }
-                }
+                override fun lookup(hostname: String): List<InetAddress> = lookupCachedDns(hostname)
             })
             .proxySelector(object : ProxySelector() {
                 override fun select(uri: URI?): List<Proxy> = listOfNotNull(YouTube.proxy ?: Proxy.NO_PROXY)

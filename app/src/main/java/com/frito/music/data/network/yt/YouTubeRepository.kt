@@ -34,11 +34,15 @@ import com.music.innertube.pages.ExplorePage
 import com.music.innertube.pages.HomePage
 import com.music.innertube.pages.PlaylistPage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import java.text.Normalizer
@@ -649,6 +653,185 @@ object YouTubeRepository {
      */
     private data class ResolvedRemoteResult(val url: String, val expiresAtMs: Long)
 
+    private data class ClientResolutionMatch(
+        val client: YouTubeClient,
+        val format: PlayerResponse.StreamingData.Format,
+        val url: String,
+        val expiresInSeconds: Int
+    )
+
+    private suspend fun tryResolveWithClient(
+        videoId: String,
+        client: YouTubeClient
+    ): ClientResolutionMatch? {
+        val poToken = poTokenFor(client, videoId)
+        val response = YouTube.player(
+            videoId = videoId,
+            playlistId = null,
+            client = client,
+            signatureTimestamp = signatureTimestampFor(client, videoId),
+            poToken = poToken?.playerRequestPoToken
+        ).getOrNull()
+        if (response == null) {
+            android.util.Log.d("YouTubeRepository", "  ${client.clientName}@${client.clientVersion}: sin respuesta /player")
+            return null
+        }
+
+        if (response.playabilityStatus.status != "OK") {
+            android.util.Log.d(
+                "YouTubeRepository",
+                "  ${client.clientName}: status=${response.playabilityStatus.status} reason=${response.playabilityStatus.reason}"
+            )
+            return null
+        }
+        val expiresInSeconds = response.streamingData?.expiresInSeconds
+        if (expiresInSeconds == null) {
+            android.util.Log.d("YouTubeRepository", "  ${client.clientName}: sin streamingData")
+            return null
+        }
+
+        // Registrar tipo de video para auto-priorización inteligente
+        response.videoDetails?.musicVideoType?.let { registerVideoType(videoId, it) }
+
+        val expectedDurationMs = response.videoDetails?.lengthSeconds?.toLongOrNull()?.times(1000L)
+        for (format in selectAudioFormatCandidates(response).take(6)) {
+            if (expectedDurationMs != null && isLikelyPreview(format, expectedDurationMs)) continue
+
+            val baseUrl = findUrlOrNull(format, videoId, client)
+            if (baseUrl == null) {
+                android.util.Log.d("YouTubeRepository", "  ${client.clientName} itag=${format.itag}: sin URL (cipher falló)")
+                continue
+            }
+            var candidateUrl: String = baseUrl
+            poToken?.streamingDataPoToken?.takeIf { client.useWebPoTokens }?.let {
+                candidateUrl = StreamClientUtils.appendPoToken(candidateUrl, it)
+            }
+
+            if (isPreviewByLength(candidateUrl, format, expectedDurationMs)) {
+                android.util.Log.d(
+                    "YouTubeRepository",
+                    "  ${client.clientName} itag=${format.itag}: descartada (preview por duración/tamaño)"
+                )
+                continue
+            }
+
+            if (!isStreamUrlPlayable(candidateUrl)) {
+                android.util.Log.d("YouTubeRepository", "  ${client.clientName} itag=${format.itag}: URL rechazada en validación")
+                continue
+            }
+
+            return ClientResolutionMatch(client, format, candidateUrl, expiresInSeconds)
+        }
+        return null
+    }
+
+    private fun commitResolvedMatch(videoId: String, match: ClientResolutionMatch): ResolvedRemoteResult {
+        val client = match.client
+        val format = match.format
+        val candidateUrl = match.url
+
+        lastSuccessfulClientKey = StreamClientUtils.buildClientKey(client)
+        streamPrefs?.edit()?.putString(KEY_LAST_CLIENT, lastSuccessfulClientKey)?.apply()
+        val rawCodec = extractCodec(format.mimeType)?.uppercase() ?: ""
+        val cleanCodec = when {
+            rawCodec.contains("OPUS") || format.mimeType.contains("opus", ignoreCase = true) -> "OPUS"
+            rawCodec.contains("MP4A") || rawCodec.contains("AAC") || format.mimeType.contains("mp4", ignoreCase = true) -> "AAC"
+            else -> rawCodec.ifBlank { "AUDIO" }
+        }
+        val container = if (format.mimeType.contains("webm", ignoreCase = true)) "WebM" else "M4A"
+        putBounded(
+            lastResolvedFormatDetails,
+            videoId,
+            ResolvedFormatDetails(
+                videoId = videoId,
+                codec = cleanCodec,
+                container = container,
+                bitrate = format.bitrate,
+                sampleRate = format.audioSampleRate ?: 44100,
+                itag = format.itag,
+                mimeType = format.mimeType
+            )
+        )
+        putBounded(lastResolvedUrls, videoId, candidateUrl)
+        val ttlMs = (match.expiresInSeconds.toLong() * 1000L - 120_000L).coerceIn(60_000L, STREAM_URL_TTL_MS)
+        android.util.Log.i(
+            "YouTubeRepository",
+            "resolved videoId=$videoId client=${client.clientName}@${client.clientVersion} itag=${format.itag} codec=$cleanCodec bitrate=${format.bitrate}"
+        )
+        return ResolvedRemoteResult(candidateUrl, System.currentTimeMillis() + ttlMs)
+    }
+
+    internal suspend fun <T : Any> raceHedged(
+        hedgeDelayMs: Long = 450L,
+        primary: suspend () -> T?,
+        hedges: List<suspend () -> T?>
+    ): T? {
+        if (hedges.isEmpty()) {
+            return try {
+                primary()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return coroutineScope {
+            val totalTasks = 1 + hedges.size
+            val resultChannel = Channel<T?>(capacity = totalTasks)
+            val primaryFailed = CompletableDeferred<Unit>()
+
+            val primaryJob = launch {
+                val match = try {
+                    primary()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (match == null) {
+                    primaryFailed.complete(Unit)
+                }
+                resultChannel.trySend(match)
+            }
+
+            val hedgeJob = launch {
+                withTimeoutOrNull(hedgeDelayMs) {
+                    primaryFailed.await()
+                }
+                for (hedge in hedges) {
+                    launch {
+                        val match = try {
+                            hedge()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        resultChannel.trySend(match)
+                    }
+                }
+            }
+
+            var winner: T? = null
+            try {
+                for (i in 0 until totalTasks) {
+                    val candidate = resultChannel.receive()
+                    if (candidate != null) {
+                        winner = candidate
+                        primaryJob.cancel()
+                        hedgeJob.cancel()
+                        break
+                    }
+                }
+            } finally {
+                primaryJob.cancel()
+                hedgeJob.cancel()
+                resultChannel.close()
+            }
+            winner
+        }
+    }
+
     private suspend fun resolveRemote(videoId: String): ResolvedRemoteResult? {
         val isLoggedIn = !YouTube.cookie.isNullOrBlank()
         val preferredCodec = appContext?.let { com.frito.music.data.preferences.StreamQualityPreferences.getCodecPreference(it) }
@@ -668,107 +851,40 @@ object YouTubeRepository {
                 (preferredCodec != com.frito.music.data.preferences.AudioCodecPreference.OPUS || !isIosClient(client))
         } ?: available.firstOrNull { !it.loginRequired || isLoggedIn } ?: ordered.first()
 
-        val streamClients = buildList {
+        val eligibleClients = buildList {
             add(initialClient)
             addAll(available)
-        }.distinct()
+        }.distinct().filter { !it.loginRequired || isLoggedIn }
 
         android.util.Log.i(
             "YouTubeRepository",
-            "resolveRemote videoId=$videoId codec=$preferredCodec loggedIn=$isLoggedIn clientes=${streamClients.size} inicial=${initialClient.clientName} recordado=$remembered"
+            "resolveRemote videoId=$videoId codec=$preferredCodec loggedIn=$isLoggedIn clientes=${eligibleClients.size} inicial=${initialClient.clientName} recordado=$remembered"
         )
 
-        for (client in streamClients) {
-            if (client.loginRequired && !isLoggedIn) continue
+        if (eligibleClients.isEmpty()) return null
 
-            val poToken = poTokenFor(client, videoId)
-            val response = YouTube.player(
-                videoId = videoId,
-                playlistId = null,
-                client = client,
-                signatureTimestamp = signatureTimestampFor(client, videoId),
-                poToken = poToken?.playerRequestPoToken
-            ).getOrNull()
-            if (response == null) {
-                android.util.Log.d("YouTubeRepository", "  ${client.clientName}@${client.clientVersion}: sin respuesta /player")
-                continue
+        val primary = eligibleClients.first()
+        val hedges = eligibleClients.drop(1).take(2)
+
+        val hedgedWinner = raceHedged(
+            hedgeDelayMs = 450L,
+            primary = { tryResolveWithClient(videoId, primary) },
+            hedges = hedges.map { hedgeClient ->
+                { tryResolveWithClient(videoId, hedgeClient) }
             }
+        )
 
-            if (response.playabilityStatus.status != "OK") {
-                android.util.Log.d(
-                    "YouTubeRepository",
-                    "  ${client.clientName}: status=${response.playabilityStatus.status} reason=${response.playabilityStatus.reason}"
-                )
-                continue
-            }
-            val expiresInSeconds = response.streamingData?.expiresInSeconds
-            if (expiresInSeconds == null) {
-                android.util.Log.d("YouTubeRepository", "  ${client.clientName}: sin streamingData")
-                continue
-            }
+        if (hedgedWinner != null) {
+            return commitResolvedMatch(videoId, hedgedWinner)
+        }
 
-            // Registrar tipo de video para auto-priorización inteligente
-            response.videoDetails?.musicVideoType?.let { registerVideoType(videoId, it) }
-
-            val expectedDurationMs = response.videoDetails?.lengthSeconds?.toLongOrNull()?.times(1000L)
-            for (format in selectAudioFormatCandidates(response).take(6)) {
-                if (expectedDurationMs != null && isLikelyPreview(format, expectedDurationMs)) continue
-
-                val baseUrl = findUrlOrNull(format, videoId, client)
-                if (baseUrl == null) {
-                    android.util.Log.d("YouTubeRepository", "  ${client.clientName} itag=${format.itag}: sin URL (cipher falló)")
-                    continue
-                }
-                var candidateUrl: String = baseUrl
-                poToken?.streamingDataPoToken?.takeIf { client.useWebPoTokens }?.let {
-                    candidateUrl = StreamClientUtils.appendPoToken(candidateUrl, it)
-                }
-
-                if (isPreviewByLength(candidateUrl, format, expectedDurationMs)) {
-                    android.util.Log.d(
-                        "YouTubeRepository",
-                        "  ${client.clientName} itag=${format.itag}: descartada (preview por duración/tamaño)"
-                    )
-                    continue
-                }
-
-                if (!isStreamUrlPlayable(candidateUrl)) {
-                    android.util.Log.d("YouTubeRepository", "  ${client.clientName} itag=${format.itag}: URL rechazada en validación")
-                    continue
-                }
-
-                lastSuccessfulClientKey = StreamClientUtils.buildClientKey(client)
-                streamPrefs?.edit()?.putString(KEY_LAST_CLIENT, lastSuccessfulClientKey)?.apply()
-                val rawCodec = extractCodec(format.mimeType)?.uppercase() ?: ""
-                val cleanCodec = when {
-                    rawCodec.contains("OPUS") || format.mimeType.contains("opus", ignoreCase = true) -> "OPUS"
-                    rawCodec.contains("MP4A") || rawCodec.contains("AAC") || format.mimeType.contains("mp4", ignoreCase = true) -> "AAC"
-                    else -> rawCodec.ifBlank { "AUDIO" }
-                }
-                val container = if (format.mimeType.contains("webm", ignoreCase = true)) "WebM" else "M4A"
-                putBounded(
-                    lastResolvedFormatDetails,
-                    videoId,
-                    ResolvedFormatDetails(
-                        videoId = videoId,
-                        codec = cleanCodec,
-                        container = container,
-                        bitrate = format.bitrate,
-                        sampleRate = format.audioSampleRate ?: 44100,
-                        itag = format.itag,
-                        mimeType = format.mimeType
-                    )
-                )
-                putBounded(lastResolvedUrls, videoId, candidateUrl)
-                val ttlMs = (expiresInSeconds.toLong() * 1000L - 120_000L).coerceIn(60_000L, STREAM_URL_TTL_MS)
-                android.util.Log.i(
-                    "YouTubeRepository",
-                    "resolved videoId=$videoId client=${client.clientName}@${client.clientVersion} itag=${format.itag} codec=$cleanCodec bitrate=${format.bitrate}"
-                )
-                return ResolvedRemoteResult(candidateUrl, System.currentTimeMillis() + ttlMs)
+        for (client in eligibleClients.drop(1 + hedges.size)) {
+            tryResolveWithClient(videoId, client)?.let {
+                return commitResolvedMatch(videoId, it)
             }
         }
-        android.util.Log.w("YouTubeRepository", "resolveRemote SIN ÉXITO videoId=$videoId (${streamClients.size} clientes probados)")
+
+        android.util.Log.w("YouTubeRepository", "resolveRemote SIN ÉXITO videoId=$videoId (${eligibleClients.size} clientes probados)")
         return null
     }
 
