@@ -17,7 +17,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
 enum class OnlineQuality(val id: String, val label: String, val badge: String, val description: String) {
-    NORMAL("normal", "Normal", "160 kbps", "YouTube Music Oficial (Rápida y garantizada)"),
+    NORMAL("normal", "Normal", "160 kbps", "Calidad Estándar (Rápida y garantizada)"),
     MEDIUM("medium", "Media", "320 kbps", "Alta fidelidad estándar (AAC 320 kbps)"),
     HIGH("flac", "Alta (Lossless)", "FLAC", "Calidad de estudio sin pérdida (Hi-Res / CD)")
 }

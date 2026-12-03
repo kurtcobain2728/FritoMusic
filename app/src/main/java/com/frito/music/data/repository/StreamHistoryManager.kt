@@ -32,6 +32,8 @@ object StreamHistoryManager {
     private val _recentSongs = MutableStateFlow<List<SongItem>>(emptyList())
     val recentSongs: StateFlow<List<SongItem>> = _recentSongs.asStateFlow()
 
+    private fun currentKey(): String = "${KEY_HISTORY}_${YouTubeLoginManager.getActiveAccountStorageKey()}"
+
     @Synchronized
     fun init(context: Context) {
         if (prefs != null) return
@@ -39,8 +41,34 @@ object StreamHistoryManager {
         loadHistory()
     }
 
+    /**
+     * Recarga el historial aislado de la cuenta actualmente activa (sin mezclar con otras cuentas).
+     */
+    fun reloadForActiveAccount() {
+        if (prefs == null) return
+        loadHistory()
+    }
+
+    fun clearForAccountKey(accountKey: String) {
+        prefs?.edit()?.remove("${KEY_HISTORY}_$accountKey")?.apply()
+    }
+
     private fun loadHistory() {
-        val jsonStr = prefs?.getString(KEY_HISTORY, null) ?: return
+        val sp = prefs ?: return
+        val scopedKey = currentKey()
+        var jsonStr = sp.getString(scopedKey, null)
+        // Migración única para el usuario que ya tenía historial antes de multi-cuenta
+        if (jsonStr == null && !sp.getBoolean("legacy_migrated_v2", false)) {
+            val legacy = sp.getString(KEY_HISTORY, null)
+            if (!legacy.isNullOrBlank()) {
+                sp.edit().putString(scopedKey, legacy).putBoolean("legacy_migrated_v2", true).apply()
+                jsonStr = legacy
+            }
+        }
+        if (jsonStr.isNullOrBlank()) {
+            synchronized(lock) { _recentSongs.value = emptyList() }
+            return
+        }
         try {
             val jsonArray = JSONArray(jsonStr)
             val list = mutableListOf<SongItem>()
@@ -74,11 +102,13 @@ object StreamHistoryManager {
             }
         } catch (e: Exception) {
             e.printStackTrace()
+            synchronized(lock) { _recentSongs.value = emptyList() }
         }
     }
 
     private fun saveHistory(snapshot: List<SongItem>) {
         val sp = prefs ?: return
+        val targetKey = currentKey()
         saveScope.launch {
             try {
                 val jsonArray = JSONArray()
@@ -95,7 +125,7 @@ object StreamHistoryManager {
                     obj.put("albumId", song.album?.id.orEmpty())
                     jsonArray.put(obj)
                 }
-                sp.edit().putString(KEY_HISTORY, jsonArray.toString()).apply()
+                sp.edit().putString(targetKey, jsonArray.toString()).apply()
             } catch (e: Exception) {
                 e.printStackTrace()
             }

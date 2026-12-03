@@ -436,7 +436,7 @@ private fun PlaylistsOnlineContent(
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        "Conecta tu cuenta de YouTube para sincronizar y reproducir tus playlists.",
+                        "Conecta tu cuenta de streaming para sincronizar y reproducir tus playlists. No es obligatorio iniciar sesión para usar la app.",
                         color = appColors.textSecondary,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center
@@ -450,7 +450,7 @@ private fun PlaylistsOnlineContent(
                         shape = RoundedCornerShape(20.dp),
                         contentPadding = PaddingValues(horizontal = 24.dp, vertical = 10.dp)
                     ) {
-                        Text("Iniciar sesión en YouTube", fontWeight = FontWeight.SemiBold)
+                        Text("Iniciar sesión", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

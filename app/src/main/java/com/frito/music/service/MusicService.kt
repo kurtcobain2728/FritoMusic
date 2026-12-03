@@ -21,14 +21,18 @@ import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.frito.music.audio.AudioEffectManagerProvider
+import com.frito.music.audio.VolumeBoostAudioProcessor
 import com.frito.music.data.network.yt.PlaybackHttpClient
 import com.frito.music.data.network.yt.StreamClientUtils
 import com.frito.music.data.network.yt.YouTubeRepository
@@ -196,6 +200,31 @@ class MusicService : MediaSessionService() {
         }
     }
 
+    /**
+     * RenderersFactory con VolumeBoostAudioProcessor incrustado en el AudioSink
+     * para garantizar sobrevolumen real (100%–200%) tanto en archivos locales como
+     * en streaming, en cualquier dispositivo Android.
+     */
+    private fun createBoostRenderersFactory(): DefaultRenderersFactory {
+        val eqManager = AudioEffectManagerProvider.getManager(this)
+        return object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: android.content.Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                val boostProcessor = VolumeBoostAudioProcessor {
+                    eqManager.getCurrentBoostPercentFast()
+                }
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(boostProcessor))
+                    .build()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
 
@@ -220,7 +249,7 @@ class MusicService : MediaSessionService() {
         val mediaSourceFactory = DefaultMediaSourceFactory(createDataSourceFactory())
             .setLoadErrorHandlingPolicy(createLoadErrorPolicy())
 
-        val player = ExoPlayer.Builder(this)
+        val player = ExoPlayer.Builder(this, createBoostRenderersFactory())
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(
@@ -248,6 +277,9 @@ class MusicService : MediaSessionService() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 updateWidget()
                 if (isPlaying) {
+                    if (player.audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
+                        eqManager.reapplyBoostIfNeeded()
+                    }
                     startCrossfadeMonitoring(player)
                     startNextTrackPreloadMonitor(player)
                     if (_sleepTimerRemainingMs.value > 0L && sleepTimerJob?.isActive != true) {
@@ -613,7 +645,7 @@ class MusicService : MediaSessionService() {
         val mediaSourceFactory = DefaultMediaSourceFactory(createDataSourceFactory())
             .setLoadErrorHandlingPolicy(createLoadErrorPolicy())
 
-        val fp = ExoPlayer.Builder(this)
+        val fp = ExoPlayer.Builder(this, createBoostRenderersFactory())
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(

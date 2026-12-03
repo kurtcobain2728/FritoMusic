@@ -242,7 +242,7 @@ fun StreamSongContextSheet(
 
             ContextActionRow(
                 icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                label = "Añadir a playlist de YouTube",
+                label = "Añadir a playlist online",
                 tint = appColors.textPrimary
             ) {
                 showAddToYtPlaylist = true

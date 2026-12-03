@@ -123,7 +123,7 @@ object PlaylistMigratorService {
             "Apple Music" -> parseAppleMusic(cleanUrl)
             "SoundCloud" -> parseSoundCloud(cleanUrl)
             "Tidal" -> parseTidal(cleanUrl)
-            else -> throw Exception("Plataforma no reconocida. Pega un enlace de Spotify, Deezer, Apple Music, YouTube Music, SoundCloud o Tidal.")
+            else -> throw Exception("Enlace no reconocido. Pega un enlace público válido de una lista de reproducción.")
         }
     }
 
@@ -584,7 +584,7 @@ object PlaylistMigratorService {
             .filter { it.isNotBlank() }
 
         if (videoIds.isEmpty()) {
-            throw Exception("No hay canciones resueltas en YouTube para crear la lista.")
+            throw Exception("No hay canciones resueltas para crear la lista.")
         }
 
         // Crear la playlist con un primer lote seguro de hasta 50 canciones y añadir el resto en lotes de 50
@@ -605,7 +605,7 @@ object PlaylistMigratorService {
         if (playlistId.isNullOrBlank()) {
             playlistId = YouTube.createPlaylist(playlist.title)
                 ?.takeIf { it.isNotBlank() }
-                ?: throw Exception("No se pudo crear la lista en tu cuenta de YouTube Music.")
+                ?: throw Exception("No se pudo crear la lista en tu cuenta de streaming.")
         }
 
         val cleanId = playlistId.removePrefix("VL")

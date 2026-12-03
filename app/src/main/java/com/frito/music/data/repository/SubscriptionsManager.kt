@@ -35,6 +35,8 @@ object SubscriptionsManager {
     private val _subscribedChannelIds = MutableStateFlow<Set<String>>(emptySet())
     val subscribedChannelIds: StateFlow<Set<String>> = _subscribedChannelIds.asStateFlow()
 
+    private fun currentKey(): String = "${KEY_SUBSCRIPTIONS}_${YouTubeLoginManager.getActiveAccountStorageKey()}"
+
     @Synchronized
     fun init(context: Context) {
         if (prefs != null) return
@@ -47,8 +49,38 @@ object SubscriptionsManager {
         }
     }
 
+    fun reloadForActiveAccount() {
+        if (prefs == null) return
+        loadSubscriptions()
+        if (YouTubeLoginManager.isLoggedIn.value) {
+            scope.launch {
+                syncWithYouTube()
+            }
+        }
+    }
+
+    fun clearForAccountKey(accountKey: String) {
+        prefs?.edit()?.remove("${KEY_SUBSCRIPTIONS}_$accountKey")?.apply()
+    }
+
     private fun loadSubscriptions() {
-        val jsonStr = prefs?.getString(KEY_SUBSCRIPTIONS, null) ?: return
+        val sp = prefs ?: return
+        val scopedKey = currentKey()
+        var jsonStr = sp.getString(scopedKey, null)
+        if (jsonStr == null && !sp.getBoolean("legacy_migrated_v2", false)) {
+            val legacy = sp.getString(KEY_SUBSCRIPTIONS, null)
+            if (!legacy.isNullOrBlank()) {
+                sp.edit().putString(scopedKey, legacy).putBoolean("legacy_migrated_v2", true).apply()
+                jsonStr = legacy
+            }
+        }
+        if (jsonStr.isNullOrBlank()) {
+            synchronized(stateLock) {
+                _subscribedArtists.value = emptyList()
+                _subscribedChannelIds.value = emptySet()
+            }
+            return
+        }
         try {
             val jsonArray = JSONArray(jsonStr)
             val list = mutableListOf<ArtistItem>()
@@ -84,11 +116,16 @@ object SubscriptionsManager {
             }
         } catch (e: Exception) {
             e.printStackTrace()
+            synchronized(stateLock) {
+                _subscribedArtists.value = emptyList()
+                _subscribedChannelIds.value = emptySet()
+            }
         }
     }
 
     private fun saveSubscriptions(snapshot: List<ArtistItem>) {
         val sp = prefs ?: return
+        val targetKey = currentKey()
         saveScope.launch {
             try {
                 val jsonArray = JSONArray()
@@ -100,7 +137,7 @@ object SubscriptionsManager {
                     artist.channelId?.let { obj.put("channelId", it) }
                     jsonArray.put(obj)
                 }
-                sp.edit().putString(KEY_SUBSCRIPTIONS, jsonArray.toString()).apply()
+                sp.edit().putString(targetKey, jsonArray.toString()).apply()
             } catch (e: Exception) {
                 e.printStackTrace()
             }

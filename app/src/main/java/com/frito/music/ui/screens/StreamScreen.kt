@@ -40,7 +40,7 @@ import com.frito.music.R
 import com.frito.music.utils.resize
 import com.frito.music.data.models.StreamableTrack
 import com.frito.music.data.repository.YouTubeLoginManager
-import com.frito.music.ui.components.YouTubeLogoutModal
+import com.frito.music.ui.components.YouTubeAccountSwitcherDialog
 import com.frito.music.ui.theme.LocalAppColors
 import com.frito.music.ui.viewmodels.PlayerViewModel
 import com.frito.music.ui.viewmodels.StreamViewModel
@@ -66,9 +66,15 @@ fun StreamScreen(
     onNavigateToFollowedArtists: () -> Unit = {},
     onNavigateToAllArtists: () -> Unit = {},
     onNavigateToAllAlbums: () -> Unit = {},
-    onNavigateToAllVideos: () -> Unit = {}
+    onNavigateToAllVideos: () -> Unit = {},
+    onNavigateToExplore: () -> Unit = {},
+    onAddAccount: () -> Unit = {},
+    onAccountChanged: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+    onOpenFritoAi: () -> Unit = {}
 ) {
     val appColors = LocalAppColors.current
+    val screenContext = androidx.compose.ui.platform.LocalContext.current
 
     val searchResults by streamViewModel.searchResults.collectAsState()
     val artistResults by streamViewModel.artistResults.collectAsState()
@@ -86,14 +92,30 @@ fun StreamScreen(
     val accountAvatar by YouTubeLoginManager.accountAvatar.collectAsState()
     val accountName by YouTubeLoginManager.accountName.collectAsState()
     val accountEmail by YouTubeLoginManager.accountEmail.collectAsState()
+    val accountHandle by YouTubeLoginManager.accountHandle.collectAsState()
+    val savedAccounts by YouTubeLoginManager.savedAccounts.collectAsState()
+    val activeAccountId by YouTubeLoginManager.activeAccountId.collectAsState()
+
+    val aiConfig by com.frito.music.data.ai.FritoAiManager.config.collectAsState()
+    val aiRecommendations by streamViewModel.aiRecommendations.collectAsState()
+    val isLoadingAi by streamViewModel.isLoadingAiRecommendations.collectAsState()
+    val aiError by streamViewModel.aiRecommendationsError.collectAsState()
 
     val searchQuery by streamViewModel.searchQuery.collectAsState()
     var selectedTab by remember { mutableStateOf(StreamTab.CANCIONES) }
-    var showLogoutModal by remember { mutableStateOf(false) }
+    var showAccountSwitcher by remember { mutableStateOf(false) }
 
     val isLoggedIn by YouTubeLoginManager.isLoggedIn.collectAsState()
 
-    LaunchedEffect(isLoggedIn) {
+    LaunchedEffect(isLoggedIn, activeAccountId, aiConfig.isRecommendationsActive) {
+        if (isLoggedIn) {
+            if (aiConfig.isRecommendationsActive) {
+                streamViewModel.loadAiRecommendationsIfEnabled(screenContext, forceRefresh = false)
+            }
+        }
+    }
+
+    LaunchedEffect(isLoggedIn, activeAccountId) {
         if (isLoggedIn) {
             if (accountAvatar.isEmpty() || accountName.isEmpty()) {
                 YouTubeLoginManager.fetchAccountInfo()
@@ -199,7 +221,7 @@ fun StreamScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
-                        .clickable { showLogoutModal = true }
+                        .clickable { showAccountSwitcher = true }
                         .padding(horizontal = 6.dp, vertical = 4.dp)
                 ) {
                     if (accountAvatar.isNotEmpty()) {
@@ -234,7 +256,7 @@ fun StreamScreen(
             val searchHistory by streamViewModel.searchHistory.collectAsState()
             var contextMenuTrack by remember { mutableStateOf<StreamableTrack?>(null) }
 
-            LaunchedEffect(Unit) {
+            LaunchedEffect(activeAccountId) {
                 streamViewModel.loadSearchHistory(context)
             }
 
@@ -432,7 +454,17 @@ fun StreamScreen(
                         onSeeAllAlbums = onNavigateToAllAlbums,
                         onSeeAllVideos = onNavigateToAllVideos,
                         onRefresh = { streamViewModel.loadHomeContent(forceRefresh = true) },
+                        onNavigateToExplore = onNavigateToExplore,
                         suggestedArtists = paginatedArtists,
+                        showAiRecommendations = aiConfig.isRecommendationsActive,
+                        aiBundle = aiRecommendations,
+                        isLoadingAi = isLoadingAi,
+                        aiError = aiError,
+                        aiProviderLabel = "${aiConfig.provider.displayName} • ${aiConfig.model}",
+                        onRefreshAiRecommendations = {
+                            streamViewModel.loadAiRecommendationsIfEnabled(screenContext, forceRefresh = true)
+                        },
+                        onOpenAiSettings = onOpenFritoAi,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -551,15 +583,44 @@ fun StreamScreen(
         }
     }
 
-    // Logout Modal
-    if (showLogoutModal) {
-        YouTubeLogoutModal(
-            accountName = accountName,
-            accountEmail = accountEmail,
-            accountAvatar = accountAvatar,
-            onDismiss = { showLogoutModal = false },
-            onLogout = {
-                YouTubeLoginManager.logout()
+    // Selector multi-cuenta "Cambiar cuenta"
+    if (showAccountSwitcher) {
+        YouTubeAccountSwitcherDialog(
+            accounts = savedAccounts,
+            activeAccountId = activeAccountId,
+            fallbackName = accountName,
+            fallbackEmail = accountEmail,
+            fallbackHandle = accountHandle,
+            fallbackAvatar = accountAvatar,
+            onDismiss = { showAccountSwitcher = false },
+            onSwitchAccount = { targetAccountId ->
+                showAccountSwitcher = false
+                if (YouTubeLoginManager.switchAccount(targetAccountId)) {
+                    val switchedName = YouTubeLoginManager.accountName.value.ifBlank { "otra cuenta" }
+                    onAccountChanged()
+                    android.widget.Toast.makeText(
+                        screenContext,
+                        "Cambiado a $switchedName",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onAddAccount = {
+                showAccountSwitcher = false
+                YouTubeLoginManager.prepareWebViewForNewAccount()
+                onAddAccount()
+            },
+            onRemoveAccount = { targetAccountId ->
+                val wasActive = targetAccountId == activeAccountId
+                YouTubeLoginManager.removeAccount(targetAccountId)
+                if (wasActive || !YouTubeLoginManager.isLoggedIn.value) {
+                    showAccountSwitcher = false
+                    onAccountChanged()
+                }
+            },
+            onOpenSettings = {
+                showAccountSwitcher = false
+                onOpenSettings()
             }
         )
     }
@@ -809,8 +870,23 @@ fun StreamLoginPrompt(
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(appColors.surface.copy(alpha = 0.85f))
+                .padding(horizontal = 24.dp, vertical = 28.dp)
         ) {
+            Text(
+                text = "Iniciar sesión para escuchar música por streaming",
+                color = appColors.textPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                lineHeight = 24.sp
+            )
+
+            Spacer(modifier = Modifier.height(18.dp))
+
             Button(
                 onClick = onLoginClick,
                 colors = ButtonDefaults.buttonColors(
@@ -818,8 +894,8 @@ fun StreamLoginPrompt(
                 ),
                 shape = RoundedCornerShape(28.dp),
                 modifier = Modifier
-                    .fillMaxWidth(0.85f)
-                    .height(56.dp)
+                    .fillMaxWidth(0.92f)
+                    .height(54.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.AccountCircle,
@@ -831,7 +907,7 @@ fun StreamLoginPrompt(
                 Text(
                     text = "Iniciar sesión",
                     color = Color.White,
-                    fontSize = 17.sp,
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -839,12 +915,12 @@ fun StreamLoginPrompt(
             Spacer(modifier = Modifier.height(18.dp))
 
             Text(
-                text = "Debes iniciar sesión si quieres escuchar música por streaming",
+                text = "No nos hacemos responsables por el uso que los usuarios le den a la app ni a las plataformas externas. Iniciar sesión es completamente opcional y no es obligatorio para usar la aplicación.",
                 color = appColors.textSecondary,
-                fontSize = 14.sp,
+                fontSize = 12.5.sp,
                 textAlign = TextAlign.Center,
-                lineHeight = 20.sp,
-                modifier = Modifier.padding(horizontal = 12.dp)
+                lineHeight = 18.sp,
+                modifier = Modifier.padding(horizontal = 4.dp)
             )
         }
     }

@@ -29,6 +29,8 @@ object FavoriteArtistsManager {
     private val _favoriteArtists = MutableStateFlow<List<ArtistItem>>(emptyList())
     val favoriteArtists: StateFlow<List<ArtistItem>> = _favoriteArtists.asStateFlow()
 
+    private fun currentKey(): String = "${KEY_ARTISTS}_${YouTubeLoginManager.getActiveAccountStorageKey()}"
+
     @Synchronized
     fun init(context: Context) {
         if (prefs != null) return
@@ -36,8 +38,30 @@ object FavoriteArtistsManager {
         loadFavorites()
     }
 
+    fun reloadForActiveAccount() {
+        if (prefs == null) return
+        loadFavorites()
+    }
+
+    fun clearForAccountKey(accountKey: String) {
+        prefs?.edit()?.remove("${KEY_ARTISTS}_$accountKey")?.apply()
+    }
+
     private fun loadFavorites() {
-        val jsonStr = prefs?.getString(KEY_ARTISTS, null) ?: return
+        val sp = prefs ?: return
+        val scopedKey = currentKey()
+        var jsonStr = sp.getString(scopedKey, null)
+        if (jsonStr == null && !sp.getBoolean("legacy_migrated_v2", false)) {
+            val legacy = sp.getString(KEY_ARTISTS, null)
+            if (!legacy.isNullOrBlank()) {
+                sp.edit().putString(scopedKey, legacy).putBoolean("legacy_migrated_v2", true).apply()
+                jsonStr = legacy
+            }
+        }
+        if (jsonStr.isNullOrBlank()) {
+            synchronized(lock) { _favoriteArtists.value = emptyList() }
+            return
+        }
         try {
             val jsonArray = JSONArray(jsonStr)
             val list = mutableListOf<ArtistItem>()
@@ -63,11 +87,13 @@ object FavoriteArtistsManager {
             }
         } catch (e: Exception) {
             e.printStackTrace()
+            synchronized(lock) { _favoriteArtists.value = emptyList() }
         }
     }
 
     private fun saveFavorites(snapshot: List<ArtistItem>) {
         val sp = prefs ?: return
+        val targetKey = currentKey()
         saveScope.launch {
             try {
                 val jsonArray = JSONArray()
@@ -78,7 +104,7 @@ object FavoriteArtistsManager {
                     artist.thumbnail?.let { obj.put("thumbnail", it) }
                     jsonArray.put(obj)
                 }
-                sp.edit().putString(KEY_ARTISTS, jsonArray.toString()).apply()
+                sp.edit().putString(targetKey, jsonArray.toString()).apply()
             } catch (e: Exception) {
                 e.printStackTrace()
             }

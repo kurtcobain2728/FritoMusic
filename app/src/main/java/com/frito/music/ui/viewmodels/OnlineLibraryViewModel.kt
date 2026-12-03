@@ -89,6 +89,23 @@ class OnlineLibraryViewModel : ViewModel() {
 
     fun clearOnlineError() { _onlineError.value = null }
 
+    /**
+     * Limpia inmediatamente el caché de listas y likes al cambiar de cuenta y recarga
+     * los datos reales de la nueva cuenta sin mezclar nada.
+     */
+    fun resetAndReloadForAccountSwitch() {
+        _likedSongs.value = emptyList()
+        _likedSongIds.value = emptySet()
+        _onlinePlaylists.value = emptyList()
+        _playlistSongs.value = null
+        _onlineError.value = null
+        com.frito.music.data.repository.MigratedPlaylistsManager.cacheOnlinePlaylists(emptyList())
+        if (com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.value) {
+            loadOnlinePlaylists()
+            loadLikedSongs()
+        }
+    }
+
     private val _onlinePlaylists = MutableStateFlow<List<com.music.innertube.models.PlaylistItem>>(emptyList())
     val onlinePlaylists: StateFlow<List<com.music.innertube.models.PlaylistItem>> = _onlinePlaylists.asStateFlow()
 
@@ -275,7 +292,7 @@ class OnlineLibraryViewModel : ViewModel() {
             errorMessage = null,
             progressCurrent = 0,
             progressTotal = playlist.tracks.size,
-            currentSongProgress = "Buscando canciones en YouTube Music..."
+            currentSongProgress = "Buscando canciones en el catálogo..."
         )
         viewModelScope.launch {
             try {
@@ -288,7 +305,7 @@ class OnlineLibraryViewModel : ViewModel() {
                 }
 
                 _migrationState.value = _migrationState.value.copy(
-                    currentSongProgress = "Guardando canciones en lotes en YouTube Music..."
+                    currentSongProgress = "Guardando canciones en lotes en tu cuenta..."
                 )
                 val createdId = com.frito.music.service.PlaylistMigratorService.syncToYouTubeAccount(
                     playlist = playlist
@@ -296,7 +313,7 @@ class OnlineLibraryViewModel : ViewModel() {
                     _migrationState.value = _migrationState.value.copy(
                         progressCurrent = synced,
                         progressTotal = total,
-                        currentSongProgress = "Guardando en YouTube Music ($synced/$total)..."
+                        currentSongProgress = "Guardando en tu cuenta ($synced/$total)..."
                     )
                 }
 

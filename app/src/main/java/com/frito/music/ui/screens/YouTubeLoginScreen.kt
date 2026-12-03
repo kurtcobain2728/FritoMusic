@@ -32,12 +32,21 @@ import kotlinx.coroutines.withContext
 @Composable
 fun YouTubeLoginScreen(
     emailHint: String? = null,
+    isAddingAnotherAccount: Boolean = false,
     onBack: () -> Unit,
     onLoginSuccess: () -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
     var hasCompletedLogin by remember { mutableStateOf(false) }
-    var loginStatus by remember { mutableStateOf(if (!emailHint.isNullOrEmpty()) "Conectando con $emailHint..." else "Cargando...") }
+    var loginStatus by remember {
+        mutableStateOf(
+            when {
+                !emailHint.isNullOrEmpty() -> "Conectando con $emailHint..."
+                isAddingAnotherAccount -> "Inicia sesión con tu otra cuenta..."
+                else -> "Cargando..."
+            }
+        )
+    }
     var retrievedVisitorData by remember { mutableStateOf("") }
     var retrievedDataSyncId by remember { mutableStateOf("") }
 
@@ -55,10 +64,12 @@ fun YouTubeLoginScreen(
         }
     }
 
-    val targetUrl = remember(emailHint) {
+    val targetUrl = remember(emailHint, isAddingAnotherAccount) {
         if (!emailHint.isNullOrEmpty()) {
             val encodedEmail = java.net.URLEncoder.encode(emailHint, "UTF-8")
             "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&login_hint=$encodedEmail&Email=$encodedEmail&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Des%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F"
+        } else if (isAddingAnotherAccount) {
+            "https://accounts.google.com/AddSession?service=youtube&hl=es&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Des%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F"
         } else {
             "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Des%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F"
         }
@@ -69,7 +80,11 @@ fun YouTubeLoginScreen(
             TopAppBar(
                 title = { 
                     Text(
-                        if (!emailHint.isNullOrEmpty()) "Acceder como $emailHint" else "Iniciar sesión", 
+                        when {
+                            !emailHint.isNullOrEmpty() -> "Acceder como $emailHint"
+                            isAddingAnotherAccount -> "Agregar otra cuenta"
+                            else -> "Iniciar sesión"
+                        },
                         color = Color.White,
                         maxLines = 1,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
@@ -138,27 +153,14 @@ fun YouTubeLoginScreen(
                                         cookieManager.flush()
                                         val freshCookie = cookieManager.getCookie("https://music.youtube.com") ?: cookie
 
-                                        val vData = retrievedVisitorData.ifBlank { YouTubeLoginManager.getVisitorData() }
-                                        val dSyncId = retrievedDataSyncId.ifBlank { YouTubeLoginManager.getDataSyncId() }
-
-                                        YouTubeLoginManager.saveLogin(
-                                            cookie = freshCookie,
-                                            visitorData = vData,
-                                            dataSyncId = dSyncId
-                                        )
+                                        val vData = retrievedVisitorData
+                                        val dSyncId = retrievedDataSyncId
 
                                         YouTube.cookie = freshCookie
                                         YouTube.dataSyncId = dSyncId.ifBlank { null }
                                         YouTube.visitorData = vData.ifBlank { null }
 
-                                        // Sincronizar suscripciones en segundo plano
-                                        coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                            runCatching {
-                                                com.frito.music.data.repository.SubscriptionsManager.syncWithYouTube()
-                                            }
-                                        }
-
-                                        // Validar llamada real a InnerTube y obtener foto de perfil y nombre
+                                        // Validar llamada real a InnerTube y obtener foto, nombre, email y @handle
                                         var accountResult = YouTube.accountInfo()
                                         if (accountResult.isFailure) {
                                             delay(1200)
@@ -168,24 +170,32 @@ fun YouTubeLoginScreen(
                                             accountResult = YouTube.accountInfo()
                                         }
 
-                                        accountResult.onSuccess { accountInfo ->
-                                            YouTubeLoginManager.saveAccountInfo(
-                                                name = accountInfo.name,
-                                                email = accountInfo.email ?: "",
-                                                handle = accountInfo.channelHandle ?: "",
-                                                avatarUrl = accountInfo.thumbnailUrl ?: ""
-                                            )
-                                            loginStatus = "¡Bienvenido ${accountInfo.name}!"
-                                            delay(600)
-                                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                                onLoginSuccess()
+                                        val resolvedInfo = accountResult.getOrNull()
+                                        YouTubeLoginManager.upsertAndActivateAccount(
+                                            cookie = YouTube.cookie ?: freshCookie,
+                                            visitorData = vData,
+                                            dataSyncId = dSyncId,
+                                            name = resolvedInfo?.name.orEmpty(),
+                                            email = resolvedInfo?.email.orEmpty(),
+                                            handle = resolvedInfo?.channelHandle.orEmpty(),
+                                            avatarUrl = resolvedInfo?.thumbnailUrl.orEmpty()
+                                        )
+
+                                        // Sincronizar suscripciones de la nueva cuenta en segundo plano
+                                        coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                            runCatching {
+                                                com.frito.music.data.repository.SubscriptionsManager.syncWithYouTube()
                                             }
-                                        }.onFailure {
-                                            loginStatus = "Sesión iniciada"
-                                            delay(600)
-                                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                                onLoginSuccess()
-                                            }
+                                        }
+
+                                        loginStatus = if (!resolvedInfo?.name.isNullOrBlank()) {
+                                            "¡Bienvenido ${resolvedInfo?.name}!"
+                                        } else {
+                                            "Sesión iniciada"
+                                        }
+                                        delay(500)
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                            onLoginSuccess()
                                         }
                                     }
                                 }
@@ -219,12 +229,16 @@ fun YouTubeLoginScreen(
                             fun onRetrieveConfig(newVisitorData: String?, newDataSyncId: String?) {
                                 if (!newVisitorData.isNullOrBlank()) {
                                     retrievedVisitorData = newVisitorData
-                                    YouTubeLoginManager.saveVisitorData(newVisitorData)
+                                    if (!isAddingAnotherAccount) {
+                                        YouTubeLoginManager.saveVisitorData(newVisitorData)
+                                    }
                                 }
                                 if (!newDataSyncId.isNullOrBlank()) {
                                     val cleanId = newDataSyncId.substringBefore("||")
                                     retrievedDataSyncId = cleanId
-                                    YouTubeLoginManager.saveDataSyncId(cleanId)
+                                    if (!isAddingAnotherAccount) {
+                                        YouTubeLoginManager.saveDataSyncId(cleanId)
+                                    }
                                 }
                             }
 
@@ -232,7 +246,9 @@ fun YouTubeLoginScreen(
                             fun onRetrieveVisitorData(newVisitorData: String?) {
                                 if (!newVisitorData.isNullOrBlank()) {
                                     retrievedVisitorData = newVisitorData
-                                    YouTubeLoginManager.saveVisitorData(newVisitorData)
+                                    if (!isAddingAnotherAccount) {
+                                        YouTubeLoginManager.saveVisitorData(newVisitorData)
+                                    }
                                 }
                             }
 
@@ -241,13 +257,23 @@ fun YouTubeLoginScreen(
                                 if (!newDataSyncId.isNullOrBlank()) {
                                     val cleanId = newDataSyncId.substringBefore("||")
                                     retrievedDataSyncId = cleanId
-                                    YouTubeLoginManager.saveDataSyncId(cleanId)
+                                    if (!isAddingAnotherAccount) {
+                                        YouTubeLoginManager.saveDataSyncId(cleanId)
+                                    }
                                 }
                             }
                         }, "Android")
 
                         webView = this
-                        loadUrl(targetUrl)
+                        if (isAddingAnotherAccount) {
+                            // Limpiar cookies SOLO del WebView antes de cargar Google para permitir elegir otra cuenta
+                            cookieManager.removeAllCookies {
+                                cookieManager.flush()
+                                post { loadUrl(targetUrl) }
+                            }
+                        } else {
+                            loadUrl(targetUrl)
+                        }
                     }
                 }
             )

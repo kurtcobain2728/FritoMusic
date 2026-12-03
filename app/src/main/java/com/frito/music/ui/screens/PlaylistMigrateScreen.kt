@@ -469,7 +469,7 @@ fun PlaylistMigrateScreen(
                                 Icon(imageVector = Icons.Rounded.PlayCircle, contentDescription = null, tint = Color.White)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (isMigrating) "Migrando lista..." else "Migrar a YouTube Music",
+                                    text = if (isMigrating) "Migrando lista..." else "Guardar en mi cuenta online",
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp
@@ -545,8 +545,8 @@ fun PlaylistMigrateScreen(
     if (showLoginPromptDialog) {
         AlertDialog(
             onDismissRequest = { showLoginPromptDialog = false },
-            title = { Text("Inicia sesión con YouTube", fontWeight = FontWeight.Bold) },
-            text = { Text("Para guardar la playlist directamente en tu cuenta de YouTube Music necesitas iniciar sesión.") },
+            title = { Text("Iniciar sesión para streaming", fontWeight = FontWeight.Bold) },
+            text = { Text("Para guardar esta playlist en tu cuenta online necesitas iniciar sesión. Iniciar sesión es opcional y no es obligatorio para usar la app.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -582,7 +582,7 @@ fun PlaylistMigrateScreen(
                 }
             },
             title = { Text("¡Playlist Migrada con Éxito!", fontWeight = FontWeight.Bold) },
-            text = { Text("La lista \"${parsedPlaylist?.title}\" se ha sincronizado en tu cuenta de YouTube Music y ya está disponible en FritoMusic.") },
+            text = { Text("La lista \"${parsedPlaylist?.title}\" se ha sincronizado en tu cuenta online y ya está disponible en FritoMusic.") },
             confirmButton = {
                 Button(
                     onClick = {

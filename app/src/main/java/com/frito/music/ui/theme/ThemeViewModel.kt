@@ -21,7 +21,13 @@ class ThemeViewModel(application: Application) : AndroidViewModel(application) {
     private val defaultThemeMode = "Oscuro"
     private val defaultAccentColor = 0xFF1DB954L // Green
 
-    private val _themeMode = MutableStateFlow(prefs.getString("theme_mode", defaultThemeMode) ?: defaultThemeMode)
+    private val initialThemeMode = (prefs.getString("theme_mode", defaultThemeMode) ?: defaultThemeMode).let {
+        if (it == "Carátula dinámica") {
+            prefs.edit().putString("theme_mode", defaultThemeMode).remove("immersive_cover_player").apply()
+            defaultThemeMode
+        } else it
+    }
+    private val _themeMode = MutableStateFlow(initialThemeMode)
     val themeMode = _themeMode.asStateFlow()
 
     private val _accentColor = MutableStateFlow(prefs.getLong("accent_color", defaultAccentColor))
@@ -34,8 +40,9 @@ class ThemeViewModel(application: Application) : AndroidViewModel(application) {
     val backgroundBlur = _backgroundBlur.asStateFlow()
 
     fun setThemeMode(mode: String) {
-        _themeMode.value = mode
-        prefs.edit().putString("theme_mode", mode).apply()
+        val cleanMode = if (mode == "Carátula dinámica") defaultThemeMode else mode
+        _themeMode.value = cleanMode
+        prefs.edit().putString("theme_mode", cleanMode).apply()
     }
 
     fun setAccentColor(colorHex: Long) {

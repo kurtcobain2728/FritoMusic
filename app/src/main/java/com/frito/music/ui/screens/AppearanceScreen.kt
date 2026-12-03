@@ -118,7 +118,7 @@ fun AppearanceScreen(
             Spacer(modifier = Modifier.weight(1f))
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
         // Selector unificado: Temas y Estudio (.fritotheme) | Clásico y Fondo
         Row(

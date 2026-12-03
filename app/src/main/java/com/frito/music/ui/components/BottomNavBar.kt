@@ -754,7 +754,13 @@ fun BottomNavBar(
                     } else Modifier
                 )
                 .clip(barShape)
-                .background(if (customSpec.enabled) appColors.surface.copy(alpha = 0.95f) else Glassmorphism.glassSurfaceColor(isDark))
+                .background(
+                    if (customSpec.enabled) {
+                        appColors.surface.copy(alpha = 0.95f)
+                    } else {
+                        Glassmorphism.glassSurfaceColor(isDark)
+                    }
+                )
                 .border(
                     width = 1.2.dp,
                     color = Glassmorphism.glassBorderColor(isDark),

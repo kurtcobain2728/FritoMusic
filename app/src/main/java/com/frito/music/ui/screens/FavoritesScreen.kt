@@ -336,7 +336,7 @@ private fun FavoritesOnlineContent(
             var showDownloadLikedSheet by remember { mutableStateOf(false) }
             if (showDownloadLikedSheet) {
                 CollectionDownloadQualityBottomSheet(
-                    collectionTitle = "Me Gusta (YouTube Music)",
+                    collectionTitle = "Me Gusta (Streaming)",
                     subtitleOwner = "Tus favoritos online",
                     coverUrl = likedSongs.firstOrNull()?.thumbnail,
                     songs = likedSongs,

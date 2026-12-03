@@ -41,12 +41,23 @@ class EqualizerManager(context: Context) {
     private val _selectedPreset = MutableStateFlow(prefs.getInt("selected_preset", -1).toShort())
     val selectedPreset = _selectedPreset.asStateFlow()
 
-    // Sobrevolumen: 100% = normal (0 dB), 150% = zona segura (+7.5 dB), 200% = modo extendido (+15 dB)
-    private val _boostPercent = MutableStateFlow(prefs.getInt("boost_percent", 100).coerceIn(100, 200))
+    // Sobrevolumen: 100% = normal (0 dB), 150% = amplificación segura (+7.5 dB), 200% = modo máximo (+14 dB)
+    @Volatile
+    private var currentBoostPercentVolatile: Int = prefs.getInt("boost_percent", 100).coerceIn(100, 200)
+    private val _boostPercent = MutableStateFlow(currentBoostPercentVolatile)
     val boostPercent = _boostPercent.asStateFlow()
 
     private val _extendedBoostUnlocked = MutableStateFlow(prefs.getBoolean("boost_extended_unlocked", false))
     val extendedBoostUnlocked = _extendedBoostUnlocked.asStateFlow()
+
+    /** Lectura libre de bloqueos para el hilo de audio DSP de ExoPlayer (VolumeBoostAudioProcessor). */
+    fun getCurrentBoostPercentFast(): Int = currentBoostPercentVolatile
+
+    /** Re-aplica el refuerzo de hardware cuando cambia la reproducción o la ruta de audio. */
+    @Synchronized
+    fun reapplyBoostIfNeeded() {
+        applyBoostToHardware(currentBoostPercentVolatile)
+    }
 
     @Synchronized
     fun attachAudioSession(audioSessionId: Int) {
@@ -146,6 +157,7 @@ class EqualizerManager(context: Context) {
     fun setBoostPercent(percent: Int) {
         val maxAllowed = if (_extendedBoostUnlocked.value) 200 else 150
         val clamped = percent.coerceIn(100, maxAllowed)
+        currentBoostPercentVolatile = clamped
         _boostPercent.value = clamped
         prefs.edit().putInt("boost_percent", clamped).apply()
         applyBoostToHardware(clamped)
@@ -158,8 +170,13 @@ class EqualizerManager(context: Context) {
                 enhancer.setTargetGain(0)
                 enhancer.enabled = false
             } else {
-                // Curva controlada: 100% -> 0 mB, 150% -> +750 mB (+7.5 dB), 200% -> +1500 mB (+15 dB)
-                val targetGainMb = ((percent - 100) * 15).coerceIn(0, 1500)
+                // Empuje complementario suave por hardware sobre el DSP PCM (evita clipping en altavoces):
+                // 150% -> +300 mB (+3 dB extra), 200% -> +650 mB (+6.5 dB extra)
+                val targetGainMb = if (percent <= 150) {
+                    ((percent - 100) * 6).coerceIn(0, 300)
+                } else {
+                    (300 + (percent - 150) * 7).coerceIn(300, 650)
+                }
                 enhancer.setTargetGain(targetGainMb)
                 enhancer.enabled = true
             }

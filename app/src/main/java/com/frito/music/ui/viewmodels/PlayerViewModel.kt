@@ -81,6 +81,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val lyricsState: StateFlow<LyricsUiState> = _lyricsState.asStateFlow()
     private var lyricsJob: Job? = null
 
+    private val _bestPartResult = MutableStateFlow<com.frito.music.utils.BestPartResult?>(null)
+    val bestPartResult: StateFlow<com.frito.music.utils.BestPartResult?> = _bestPartResult.asStateFlow()
+    private var bestPartJob: Job? = null
+
     fun setPreparingAudio(audio: AudioFile, videoId: String? = null) {
         _currentAudio.value = audio
         _currentVideoId.value = videoId
@@ -542,7 +546,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 channelCount = channels,
                 itag = resolved.itag,
                 isLocal = false,
-                sourceDescription = "YouTube Audio (itag ${resolved.itag})"
+                sourceDescription = "Audio en Streaming (itag ${resolved.itag})"
             )
         } else if (audioTrack != null) {
             val mime = audioTrack.sampleMimeType.orEmpty().lowercase()
@@ -745,6 +749,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         lastRecordedMediaId = null
         recoveryJob?.cancel()
         recoveryJob = null
+        lyricsJob?.cancel()
+        lyricsJob = null
+        bestPartJob?.cancel()
+        bestPartJob = null
 
         audioFilesMap.clear()
         pendingStreamVideoIds.clear()
@@ -1319,8 +1327,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         lastRecordedMediaId = null
         recoveryJob?.cancel()
         recoveryJob = null
-        recoveryJob?.cancel()
-        recoveryJob = null
+        lyricsJob?.cancel()
+        lyricsJob = null
+        bestPartJob?.cancel()
+        bestPartJob = null
         mediaController?.let {
             runCatching { it.pause() }
             runCatching { it.stop() }
@@ -1345,32 +1355,132 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _durationMs.value = 0L
         lyricsJob?.cancel()
         _lyricsState.value = LyricsUiState.Idle
+        bestPartJob?.cancel()
+        _bestPartResult.value = null
+    }
+
+    private fun bestPartCacheKey(audio: AudioFile, videoId: String?): String {
+        return videoId?.takeIf { it.isNotBlank() }
+            ?: audio.path.takeIf { it.isNotBlank() }
+            ?: "${audio.artist}|${audio.title}"
     }
 
     fun loadLyricsForCurrentAudio(forceRefresh: Boolean = false) {
         val audio = _currentAudio.value
         if (audio == null) {
             _lyricsState.value = LyricsUiState.Idle
+            bestPartJob?.cancel()
+            _bestPartResult.value = null
             return
         }
+        val videoId = _currentVideoId.value
+        val localPath = if (isLocalPath(audio.path)) audio.path else null
+        val cacheKey = bestPartCacheKey(audio, videoId)
+        val initialDurationMs = mediaController?.duration?.takeIf { it > 0L }
+            ?: audio.durationMs.takeIf { it > 0L }
+            ?: _durationMs.value
+
+        // Pre-cargar resultado en caché o heurística inmediata para "Mejor Parte"
+        _bestPartResult.value = com.frito.music.utils.BestPartDetector.getCached(cacheKey)
+            ?: if (initialDurationMs > 0L) com.frito.music.utils.BestPartDetector.musicalHeuristic(initialDurationMs) else null
+
+        bestPartJob?.cancel()
+        if (localPath != null && _bestPartResult.value?.source != com.frito.music.utils.BestPartSource.LYRICS_CHORUS) {
+            val safeDurationMs = initialDurationMs
+            // Analizar energía acústica local en segundo plano (sin tocar MediaController fuera del Main thread)
+            bestPartJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    delay(400L)
+                    val dur = safeDurationMs.takeIf { it > 0L }
+                        ?: audio.durationMs.takeIf { it > 0L }
+                        ?: _durationMs.value
+                    val detected = com.frito.music.utils.BestPartDetector.detect(
+                        cacheKey = cacheKey,
+                        songTitle = audio.title,
+                        durationMs = dur,
+                        syncedLines = emptyList(),
+                        localFilePath = localPath
+                    )
+                    if (_currentAudio.value?.path == audio.path) {
+                        val current = _bestPartResult.value
+                        if (current == null || current.source == com.frito.music.utils.BestPartSource.MUSICAL_HEURISTIC) {
+                            _bestPartResult.value = detected
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Nunca interrumpir la reproducción offline por un archivo con metadatos dañados
+                }
+            }
+        }
+
         lyricsJob?.cancel()
         lyricsJob = viewModelScope.launch {
-            _lyricsState.value = LyricsUiState.Loading
-            val durationSec = (mediaController?.duration?.takeIf { it > 0 } ?: audio.durationMs.takeIf { it > 0 })?.let { it / 1000 }
-            val lyrics = lyricsRepository.getLyrics(
-                title = audio.title,
-                artist = audio.artist,
-                durationSeconds = durationSec,
-                localFilePath = if (isLocalPath(audio.path)) audio.path else null,
-                videoId = _currentVideoId.value,
-                forceRefresh = forceRefresh
-            )
-            if (lyrics != null && (lyrics.lines.isNotEmpty() || !lyrics.plainLyrics.isNullOrBlank())) {
-                _lyricsState.value = LyricsUiState.Success(lyrics)
-            } else {
+            try {
+                _lyricsState.value = LyricsUiState.Loading
+                val durationSec = (mediaController?.duration?.takeIf { it > 0 } ?: audio.durationMs.takeIf { it > 0 })?.let { it / 1000 }
+                val lyrics = lyricsRepository.getLyrics(
+                    title = audio.title,
+                    artist = audio.artist,
+                    durationSeconds = durationSec,
+                    localFilePath = localPath,
+                    videoId = videoId,
+                    forceRefresh = forceRefresh
+                )
+                if (lyrics != null && (lyrics.lines.isNotEmpty() || !lyrics.plainLyrics.isNullOrBlank())) {
+                    _lyricsState.value = LyricsUiState.Success(lyrics)
+                    if (lyrics.isSynced && lyrics.lines.size >= 6) {
+                        val durMs = mediaController?.duration?.takeIf { it > 0L }
+                            ?: audio.durationMs.takeIf { it > 0L }
+                            ?: _durationMs.value
+                        val refined = withContext(Dispatchers.Default) {
+                            com.frito.music.utils.BestPartDetector.detect(
+                                cacheKey = cacheKey,
+                                songTitle = audio.title,
+                                durationMs = durMs,
+                                syncedLines = lyrics.lines,
+                                localFilePath = localPath
+                            )
+                        }
+                        if (_currentAudio.value?.path == audio.path) {
+                            _bestPartResult.value = refined
+                        }
+                    }
+                } else {
+                    _lyricsState.value = LyricsUiState.Empty
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
                 _lyricsState.value = LyricsUiState.Empty
             }
         }
+    }
+
+    /**
+     * Adelanta la canción actual (offline u online) directamente a su "Mejor Parte"
+     * (estribillo detectado, pico acústico real o punto musical óptimo) y reanuda reproducción.
+     */
+    fun jumpToBestPart(): Long? {
+        val controller = mediaController ?: return null
+        val audio = _currentAudio.value ?: return null
+        val dur = controller.duration.takeIf { it > 0L }
+            ?: _durationMs.value.takeIf { it > 0L }
+            ?: audio.durationMs.takeIf { it > 0L }
+            ?: return null
+
+        val cachedOrDetected = _bestPartResult.value
+            ?: com.frito.music.utils.BestPartDetector.getCached(bestPartCacheKey(audio, _currentVideoId.value))
+            ?: com.frito.music.utils.BestPartDetector.musicalHeuristic(dur)
+
+        val maxSafe = (dur - 2_000L).coerceAtLeast(0L)
+        val targetMs = cachedOrDetected.timestampMs.coerceIn(0L, maxSafe)
+        seekToMs(targetMs)
+        if (!controller.isPlaying) {
+            controller.play()
+        }
+        return targetMs
     }
 
     fun skipNext() {
@@ -1600,6 +1710,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         networkCallback = null
         recoveryJob?.cancel()
         recoveryJob = null
+        lyricsJob?.cancel()
+        lyricsJob = null
+        bestPartJob?.cancel()
+        bestPartJob = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         mediaController?.release()
@@ -1625,5 +1739,5 @@ data class RealAudioFormatInfo(
     val channelCount: Int = 2,
     val itag: Int? = null,
     val isLocal: Boolean = false,
-    val sourceDescription: String = "YouTube Audio"
+    val sourceDescription: String = "Audio en Streaming"
 )

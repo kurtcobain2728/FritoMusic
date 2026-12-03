@@ -1068,5 +1068,43 @@ object YouTubeRepository {
         val result = YouTube.search(query, YouTube.SearchFilter.FILTER_ALBUM)
         result.getOrThrow().items.filterIsInstance<AlbumItem>()
     }
+
+    /**
+     * Obtiene las secciones oficiales de Estados de ánimo, Momentos y Géneros de YouTube Music.
+     */
+    suspend fun getMoodsAndGenres(): Result<List<com.music.innertube.pages.MoodAndGenres>> =
+        withContext(Dispatchers.IO) {
+            YouTube.moodAndGenres()
+        }
+
+    /**
+     * Explora el contenido temático (estantes de playlists, álbumes y canciones) de una categoría
+     * usando su endpoint oficial de YouTube Music.
+     */
+    suspend fun browseCategory(
+        browseId: String,
+        params: String?
+    ): Result<com.music.innertube.pages.BrowseResult> = withContext(Dispatchers.IO) {
+        YouTube.browse(browseId, params)
+    }
+
+    /**
+     * Busca listas de reproducción destacadas / curadas por temática (respaldo y enriquecimiento
+     * para portadas y sub-géneros en Explorar).
+     */
+    suspend fun searchFeaturedPlaylists(query: String): Result<List<PlaylistItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val featured = YouTube.search(query, YouTube.SearchFilter.FILTER_FEATURED_PLAYLIST)
+                    .getOrNull()?.items?.filterIsInstance<PlaylistItem>().orEmpty()
+                if (featured.size >= 4) {
+                    featured.distinctBy { it.id }
+                } else {
+                    val community = YouTube.search(query, YouTube.SearchFilter.FILTER_COMMUNITY_PLAYLIST)
+                        .getOrNull()?.items?.filterIsInstance<PlaylistItem>().orEmpty()
+                    (featured + community).distinctBy { it.id }
+                }
+            }
+        }
 }
 

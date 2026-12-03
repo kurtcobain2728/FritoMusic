@@ -154,6 +154,40 @@ fun EqualizerScreen(playerViewModel: PlayerViewModel, onBack: () -> Unit) {
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(100, 125, 150, 200).forEach { preset ->
+                    val isSelected = boostPercent == preset
+                    val chipAccent = if (preset > 150) Color(0xFFFF7043) else appColors.accent
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (isSelected) chipAccent.copy(alpha = 0.22f)
+                                else appColors.background
+                            )
+                            .clickable {
+                                if (preset > 150 && !extendedBoostUnlocked) {
+                                    eqManager.setExtendedBoostUnlocked(true)
+                                }
+                                eqManager.setBoostPercent(preset)
+                            }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "$preset%",
+                            color = if (isSelected) chipAccent else appColors.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {

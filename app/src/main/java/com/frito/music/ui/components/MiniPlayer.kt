@@ -210,7 +210,7 @@ fun MiniPlayer(
                             if (isPlaying && !isPixel) {
                                 Modifier.glowShadow(
                                     color = if (customSpec.enabled) appColors.accent else Glassmorphism.emeraldAccent,
-                                    alpha = if (isCyber || isWalkman) 0.34f else 0.22f,
+                                    alpha = if (isCyber || isWalkman) 0.34f else 0.24f,
                                     blurRadius = 20.dp,
                                     spreadRadius = 1.dp,
                                     shape = containerShape

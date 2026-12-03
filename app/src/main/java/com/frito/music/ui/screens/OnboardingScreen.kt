@@ -458,9 +458,9 @@ fun YouTubeLoginRecommendationPage(
     val isLoggedIn by com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.collectAsState()
     PermissionPageContent(
         icon = Icons.Filled.PlayCircle,
-        title = "Conecta YouTube Music (Recomendado)",
-        description = "Inicia sesión para desbloquear recomendaciones reales para ti, 'Vuelve a escuchar' sincronizado, tus playlists y Me Gusta. También puedes usar FritoMusic 100% offline.",
-        buttonText = if (isLoggedIn) "Cuenta conectada" else "Iniciar sesión con YouTube",
+        title = "Iniciar sesión para escuchar música por streaming",
+        description = "Conecta tu cuenta si deseas reproducir música en streaming y sincronizar tus listas y favoritos.\n\nNo nos hacemos responsables por el uso que los usuarios le den a la app ni a las plataformas externas. No es obligatorio iniciar sesión para usar la aplicación.",
+        buttonText = if (isLoggedIn) "Cuenta conectada" else "Iniciar sesión",
         isGranted = isLoggedIn,
         onRequest = onLogin,
         onSkip = onSkip

@@ -132,7 +132,7 @@ fun YouTubePlaylistDetailScreen(
             if (showDownloadPlaylistSheet && songs.isNotEmpty()) {
                 CollectionDownloadQualityBottomSheet(
                     collectionTitle = playlist.title.ifBlank { "Playlist" },
-                    subtitleOwner = playlist.author?.name ?: "YouTube Music",
+                    subtitleOwner = playlist.author?.name ?: "Streaming",
                     coverUrl = playlist.thumbnail,
                     songs = songs,
                     isPlaylist = true,

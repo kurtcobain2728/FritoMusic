@@ -104,7 +104,7 @@ fun StreamQualityScreen(
         ) {
             item {
                 Text(
-                    text = "Selecciona el códec de audio y la fidelidad de reproducción para canciones en streaming de YouTube Music.",
+                    text = "Selecciona el códec de audio y la fidelidad de reproducción para canciones en streaming.",
                     color = appColors.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
@@ -237,13 +237,13 @@ fun StreamQualityScreen(
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "¿Cómo funcionan los códecs en YouTube Music?",
+                                text = "¿Cómo funcionan los códecs de streaming?",
                                 color = appColors.textPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "• 🔵 OPUS (WebM): Es el códec por defecto de YouTube. Ofrece la mayor fidelidad y transparencia acústica a ~160 kbps (itag 251).\n\n" +
+                                text = "• 🔵 OPUS (WebM): Códec de audio moderno de alta eficiencia. Ofrece excelente fidelidad y transparencia acústica a ~160 kbps.\n\n" +
                                         "• 🟣 AAC (M4A): Es el estándar universal de audio. Al transmitirse por auriculares Bluetooth (AAC), el sistema operativo no necesita recodificar el audio, preservando nitidez y reduciendo latencia.\n\n" +
                                         "• 🟢 Automático: Selecciona dinámicamente entre Opus y AAC dependiendo de la estabilidad de tu conexión Wi-Fi o datos móviles.",
                                 color = appColors.textSecondary,

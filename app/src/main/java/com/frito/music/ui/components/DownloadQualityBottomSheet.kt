@@ -236,7 +236,7 @@ internal fun DownloadQualitySheetContent(
 
             QualityOptionCard(
                 icon = Icons.Rounded.MusicNote,
-                title = "Normal (YouTube Music)",
+                title = "Normal (Estándar)",
                 subtitle = "Opus ~160 kbps • Rápida y garantizada",
                 badge = "160 kbps",
                 badgeColor = Color(0xFF4CAF50),

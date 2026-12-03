@@ -66,6 +66,7 @@ fun MoreScreen(
     onNavigateToStorageCache: () -> Unit = {},
     onNavigateToVideoSettings: () -> Unit = {},
     onNavigateToThemeStudio: () -> Unit = {},
+    onNavigateToFritoAi: () -> Unit = {},
     hasAvailableUpdate: Boolean = false,
     favoritesCount: Int,
     playlistsCount: Int
@@ -164,7 +165,15 @@ fun MoreScreen(
         }
     }
 
+    val aiConfig by com.frito.music.data.ai.FritoAiManager.config.collectAsState()
+    val aiSubtitle = when {
+        aiConfig.isRecommendationsActive -> "Activo • ${aiConfig.provider.displayName} (${aiConfig.model})"
+        aiConfig.hasApiKey -> "API conectada • Recomendaciones desactivadas"
+        else -> "Conecta tu clave API (Gemini, OpenCode, OpenRouter y más)"
+    }
+
     val menuItems = listOf(
+        MenuItem("FritoMusic IA", aiSubtitle, Icons.Default.AutoAwesome, Color(0xFF8B5CF6)) { onNavigateToFritoAi() },
         MenuItem("Recap Musical", "Tus minutos, canciones y artistas más escuchados", Icons.Default.AutoAwesome, Color(0xFF10B981)) { onNavigateToRecap() },
         MenuItem("Favoritos", "$favoritesCount canciones", Icons.Default.Favorite, Color(0xFFFF6B6B)) { onNavigateToFavorites() },
         MenuItem("Listas de Reproducción", "$playlistsCount listas", Icons.AutoMirrored.Filled.FormatListBulleted, appColors.accent) { onNavigateToPlaylists() },
@@ -172,9 +181,9 @@ fun MoreScreen(
         MenuItem("Video Canvas y Reproducción", videoSettingsSummary, Icons.Default.OndemandVideo, Color(0xFFFF5722)) { onNavigateToVideoSettings() },
         MenuItem("Crossfade", if (crossfadeEnabled) "$crossfadeDuration s de fundido" else "Desactivado", Icons.Default.GraphicEq, Color(0xFF00E676)) { onNavigateToCrossfade() },
         MenuItem("Almacenamiento y Caché", "${com.frito.music.data.preferences.StorageCacheManager.formatBytes(cacheLimit)} máx • Administrar", Icons.Default.Storage, Color(0xFF3F51B5)) { onNavigateToStorageCache() },
-        MenuItem("Migrar Playlist", "Importa de Spotify, Apple, Deezer, YT y más (sin límite)", Icons.Default.SwapHoriz, Color(0xFF1DB954)) { onNavigateToMigrate() },
+        MenuItem("Migrar Playlist", "Importa tus listas públicas mediante enlace (sin límite)", Icons.Default.SwapHoriz, Color(0xFF1DB954)) { onNavigateToMigrate() },
         MenuItem("Ocultos", "Ver y restaurar archivos y carpetas ocultos", Icons.Default.VisibilityOff, Color(0xFF7E57C2)) { onNavigateToHidden() },
-        MenuItem("Ecualizador y Volumen Boost", "Ecualizador + Amplificador hasta 150%+", Icons.Default.Tune, Color(0xFF00BCD4)) { onNavigateToEqualizer() },
+        MenuItem("Ecualizador y Volumen Boost", "Ecualizador + Amplificador hasta 200%", Icons.Default.Tune, Color(0xFF00BCD4)) { onNavigateToEqualizer() },
         MenuItem("Apariencia", "Pixel Art, Cyberpunk, Walkman, Vaporwave, Frutiger Aero, Liquid Glass y .fritotheme", Icons.Default.Palette, Color(0xFF9C27B0)) { onNavigateToAppearance() },
         MenuItem("Ubicación de Descarga", currentDownloadDir, Icons.Default.Folder, Color(0xFFFF9800)) { showDownloadDirDialog = true },
         MenuItem("Reproductor Predeterminado", "Configurar en ajustes de Android", Icons.Default.CheckCircle, Color(0xFF2196F3)) { openDefaultApps() },

@@ -109,7 +109,7 @@ fun StreamPlaylistsScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = if (selectedTab == 0) "Tus colecciones de YouTube Music" else "Las mejores listas seleccionadas",
+                    text = if (selectedTab == 0) "Tus colecciones en la nube" else "Las mejores listas seleccionadas",
                     color = appColors.textSecondary,
                     fontSize = 13.sp
                 )
@@ -184,7 +184,7 @@ fun StreamPlaylistsScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "YT",
+                            text = "Mis Listas",
                             color = tab0Text,
                             fontSize = 14.sp,
                             fontWeight = if (isTab0) FontWeight.Bold else FontWeight.Medium
@@ -288,14 +288,14 @@ fun StreamPlaylistsScreen(
                                     )
                                 }
                                 Text(
-                                    text = "Inicia sesión en YouTube",
+                                    text = "Iniciar sesión para streaming",
                                     color = appColors.textPrimary,
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold,
                                     textAlign = TextAlign.Center
                                 )
                                 Text(
-                                    text = "Conecta tu cuenta para ver tus listas de YouTube Music, sincronizar listas migradas y administrarlas.",
+                                    text = "Conecta tu cuenta para ver tus listas online, sincronizar listas migradas y administrarlas. No es obligatorio iniciar sesión para usar la app.",
                                     color = appColors.textSecondary,
                                     fontSize = 13.sp,
                                     textAlign = TextAlign.Center
@@ -350,7 +350,7 @@ fun StreamPlaylistsScreen(
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Tus listas de YouTube Music aparecerán aquí cuando las sincronices o crees.",
+                                    text = "Tus listas online aparecerán aquí cuando las sincronices o crees.",
                                     color = appColors.textSecondary,
                                     fontSize = 13.sp,
                                     textAlign = TextAlign.Center
@@ -604,7 +604,7 @@ private fun UserPlaylistItemCard(
             )
             Spacer(modifier = Modifier.height(3.dp))
             Text(
-                text = playlist.songCountText ?: "Playlist de YouTube",
+                text = playlist.songCountText ?: "Playlist online",
                 color = appColors.textSecondary,
                 fontSize = 12.sp,
                 maxLines = 1,

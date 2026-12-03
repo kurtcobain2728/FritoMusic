@@ -3,8 +3,10 @@ package com.frito.music.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -22,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.BookmarkBorder
@@ -31,11 +34,9 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
@@ -115,6 +116,8 @@ fun PlayerScreen(
     val isOnlineLiked = currentVideoId != null && likedSongIds.contains(currentVideoId)
     val playlists by viewModel.playlists.collectAsState()
     val lyricsState by viewModel.lyricsState.collectAsState()
+    val positionMs by viewModel.positionMs.collectAsState()
+    val bestPartResult by viewModel.bestPartResult.collectAsState()
     val playbackSpeed by viewModel.playbackSpeed.collectAsState()
     val playbackPitch by viewModel.playbackPitch.collectAsState()
     val currentQueue by viewModel.currentQueue.collectAsState()
@@ -224,7 +227,7 @@ fun PlayerScreen(
                 )
             }
     ) {
-        // Fondo del reproductor: Video Canvas full-bleed (estilo Spotify Canvas / YT Music) o ambiental
+        // Fondo del reproductor: Video Canvas full-bleed (estilo Spotify Canvas) o ambiental
         if (isVideoMode && !currentVideoId.isNullOrBlank()) {
             NativeVideoCanvasPlayer(
                 videoId = currentVideoId!!,
@@ -288,7 +291,7 @@ fun PlayerScreen(
             // Tirador superior de arrastre (Dismiss handle)
             Box(
                 modifier = Modifier
-                    .padding(top = 8.dp, bottom = 12.dp)
+                    .padding(top = 6.dp, bottom = 8.dp)
                     .width(44.dp)
                     .height(4.5.dp)
                     .clip(RoundedCornerShape(2.5.dp))
@@ -306,7 +309,7 @@ fun PlayerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 8.dp),
+                    .padding(bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // Botón circular de cerrar
@@ -450,7 +453,7 @@ fun PlayerScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (isOnline) Icons.Rounded.PlaylistAdd else Icons.Rounded.BookmarkBorder,
+                            imageVector = if (isOnline) Icons.AutoMirrored.Rounded.PlaylistAdd else Icons.Rounded.BookmarkBorder,
                             contentDescription = "Añadir a lista",
                             tint = effectivePrimary,
                             modifier = Modifier.size(22.dp)
@@ -459,13 +462,11 @@ fun PlayerScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.weight(1f))
-
             // Toggle [ Carátula | Video ] visible únicamente si la pista es online y tiene video disponible
             if (isOnline && !currentVideoId.isNullOrBlank() && isVideoAvailable) {
                 Row(
                     modifier = Modifier
-                        .padding(bottom = 10.dp)
+                        .padding(bottom = 6.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .background(if (isDark || isVideoMode) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f))
                         .border(
@@ -555,8 +556,20 @@ fun PlayerScreen(
                 }
             }
 
-            if (!isVideoMode) {
-                val customThemeSpec = com.frito.music.ui.theme.LocalCustomThemeSpec.current
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!isVideoMode) {
+                    val targetArtSize = minOf(maxWidth - 16.dp, maxHeight - 8.dp).coerceAtLeast(120.dp)
+                    val animatedArtSize by animateDpAsState(
+                        targetValue = targetArtSize,
+                        animationSpec = tween(220),
+                        label = "responsiveArtSize"
+                    )
+                    val customThemeSpec = com.frito.music.ui.theme.LocalCustomThemeSpec.current
                 val secondaryThemeAccent = remember(customThemeSpec.accentSecondaryHex) {
                     com.frito.music.ui.theme.FritoThemeEngine.parseHexColor(customThemeSpec.accentSecondaryHex, Color(0xFFFFD166))
                 }
@@ -603,9 +616,7 @@ fun PlayerScreen(
                 }
 
                 val gestureModifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp)
-                    .aspectRatio(1f)
+                    .size(animatedArtSize)
                     .graphicsLayer {
                         translationX = animatedDragX
                         rotationZ = (animatedDragX / 35f).coerceIn(-8f, 8f)
@@ -804,12 +815,47 @@ fun PlayerScreen(
                         )
                     }
                 }
-            } else {
-                // Modo Video activo: la carátula se retira por completo para mostrar el video Canvas en todo el reproductor
-                Spacer(modifier = Modifier.weight(1f))
+                } else {
+                    // Modo Video activo: la carátula se retira por completo para mostrar el video Canvas en todo el reproductor
+                    Spacer(modifier = Modifier.fillMaxSize())
+                }
             }
 
-            Spacer(modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            val isNearBestPart = bestPartResult?.let { bp ->
+                positionMs in bp.timestampMs..(bp.timestampMs + 10_000L)
+            } == true
+
+            // Cápsula centrada "🎵 Mejor Parte" (funciona offline y online)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                com.frito.music.ui.screens.player.BestPartPillButton(
+                    isHighlighted = isNearBestPart,
+                    containerColor = if (isVideoMode) Color.Black.copy(alpha = 0.42f) else overlayPillBg,
+                    borderColor = if (isVideoMode) Color.White.copy(alpha = 0.36f) else overlayPillBorder,
+                    contentColor = effectivePrimary,
+                    onClick = {
+                        viewModel.jumpToBestPart()
+                    }
+                )
+            }
+
+            // Letra en vivo (solo idioma original) arriba del nombre de la canción, clickable para ir a Letras
+            com.frito.music.ui.screens.player.PlayerLiveLyricTicker(
+                lyricsState = lyricsState,
+                positionMs = positionMs,
+                activeColor = effectivePrimary,
+                inactiveColor = effectiveSecondary.copy(alpha = 0.65f),
+                onOpenLyrics = { showLyrics = true },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp)
+            )
 
             // Título, Artista y Botones de Acción
             Row(
@@ -939,7 +985,7 @@ fun PlayerScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             // Barra Waveform de Progreso Acústico & Tiempos
             PlayerProgressSection(
@@ -952,7 +998,7 @@ fun PlayerScreen(
                 appColors = appColors
             )
 
-            Spacer(modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.height(12.dp))
 
             // Controles Principales de Reproducción (adaptados a tema: Glass, Arcade 16-Bit o Cyberpunk Hex)
             val controlsThemeSpec = com.frito.music.ui.theme.LocalCustomThemeSpec.current
@@ -1433,18 +1479,18 @@ fun PlayerScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.height(12.dp))
 
             // Botones Cápsula de Cristal: Velocidad & Tono + Letra + Lista + Sueño/Boost (siempre visibles y sin recorte)
             Row(
                 modifier = Modifier
-                    .padding(bottom = 12.dp)
+                    .padding(bottom = 10.dp)
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // 1. Botón Velocidad y Tono (Estilo Musicolet)
+                // 1. Botón Velocidad y Tono
                 Box(
                     modifier = Modifier
                         .glowShadow(
@@ -1471,7 +1517,7 @@ fun PlayerScreen(
                             haptics.light()
                             showSpeedPitchSheet = true
                         }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -1480,7 +1526,7 @@ fun PlayerScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(19.dp)
+                                .size(17.dp)
                                 .clip(CircleShape)
                                 .background(
                                     if (playbackSpeed != 1.0f || playbackPitch != 1.0f)
@@ -1495,13 +1541,13 @@ fun PlayerScreen(
                                 tint = if (playbackSpeed != 1.0f || playbackPitch != 1.0f)
                                     Glassmorphism.emeraldAccent
                                 else Color(0xFF60A5FA),
-                                modifier = Modifier.size(12.dp)
+                                modifier = Modifier.size(11.dp)
                             )
                         }
                         Text(
                             text = String.format(java.util.Locale.US, "%.2fx", playbackSpeed),
                             color = effectivePrimary,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false
@@ -1530,7 +1576,7 @@ fun PlayerScreen(
                             haptics.light()
                             showLyrics = true
                         }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -1539,7 +1585,7 @@ fun PlayerScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(19.dp)
+                                .size(17.dp)
                                 .clip(CircleShape)
                                 .background(Color(0xFF10B981).copy(alpha = 0.22f)),
                             contentAlignment = Alignment.Center
@@ -1548,13 +1594,13 @@ fun PlayerScreen(
                                 imageVector = Icons.Rounded.Lyrics,
                                 contentDescription = null,
                                 tint = Color(0xFF10B981),
-                                modifier = Modifier.size(12.dp)
+                                modifier = Modifier.size(11.dp)
                             )
                         }
                         Text(
                             text = "Letra",
                             color = effectivePrimary,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false
@@ -1587,7 +1633,7 @@ fun PlayerScreen(
                             haptics.light()
                             showQueueSheet = true
                         }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -1596,7 +1642,7 @@ fun PlayerScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(19.dp)
+                                .size(17.dp)
                                 .clip(CircleShape)
                                 .background(Color(0xFF8B5CF6).copy(alpha = 0.22f)),
                             contentAlignment = Alignment.Center
@@ -1605,13 +1651,13 @@ fun PlayerScreen(
                                 imageVector = Icons.AutoMirrored.Filled.QueueMusic,
                                 contentDescription = null,
                                 tint = Color(0xFFA78BFA),
-                                modifier = Modifier.size(12.dp)
+                                modifier = Modifier.size(11.dp)
                             )
                         }
                         Text(
                             text = "Lista",
                             color = effectivePrimary,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false
@@ -1661,7 +1707,7 @@ fun PlayerScreen(
                             haptics.light()
                             showSleepBoostSheet = true
                         }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -1670,7 +1716,7 @@ fun PlayerScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(19.dp)
+                                .size(17.dp)
                                 .clip(CircleShape)
                                 .background(Color(0xFFF59E0B).copy(alpha = 0.22f)),
                             contentAlignment = Alignment.Center
@@ -1679,7 +1725,7 @@ fun PlayerScreen(
                                 imageVector = Icons.Rounded.Bedtime,
                                 contentDescription = "Temporizador y Sobrevolumen",
                                 tint = if (hasTimerOrBoost) appColors.accent else Color(0xFFFBBF24),
-                                modifier = Modifier.size(12.dp)
+                                modifier = Modifier.size(11.dp)
                             )
                         }
                         Text(
@@ -1689,7 +1735,7 @@ fun PlayerScreen(
                                 else -> "Boost"
                             },
                             color = if (hasTimerOrBoost) appColors.accent else effectivePrimary,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false
@@ -1712,6 +1758,7 @@ fun PlayerScreen(
             )
         ) {
             val lyricsPositionMs by viewModel.positionMs.collectAsState()
+            val lyricsDurationMs by viewModel.durationMs.collectAsState()
             SyncedLyricsView(
                 lyricsState = lyricsState,
                 positionMs = lyricsPositionMs,
@@ -1726,7 +1773,10 @@ fun PlayerScreen(
                 artist = audio.artist,
                 accentColor = appColors.accent,
                 isPlaying = isPlaying,
-                playbackSpeed = playbackSpeed
+                playbackSpeed = playbackSpeed,
+                audioPath = audio.path,
+                videoId = currentVideoId,
+                durationMs = lyricsDurationMs
             )
         }
 

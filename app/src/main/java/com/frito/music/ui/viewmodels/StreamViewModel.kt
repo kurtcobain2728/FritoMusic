@@ -169,6 +169,18 @@ class StreamViewModel : ViewModel() {
     private val _isLoadingSubscribed = MutableStateFlow(false)
     val isLoadingSubscribed: StateFlow<Boolean> = _isLoadingSubscribed.asStateFlow()
 
+    // Recomendaciones musicales con IA (solo activas si el usuario ingresó su clave API y marcó el check)
+    private val _aiRecommendations = MutableStateFlow<com.frito.music.data.ai.AiRecommendationBundle?>(null)
+    val aiRecommendations: StateFlow<com.frito.music.data.ai.AiRecommendationBundle?> = _aiRecommendations.asStateFlow()
+
+    private val _isLoadingAiRecommendations = MutableStateFlow(false)
+    val isLoadingAiRecommendations: StateFlow<Boolean> = _isLoadingAiRecommendations.asStateFlow()
+
+    private val _aiRecommendationsError = MutableStateFlow<String?>(null)
+    val aiRecommendationsError: StateFlow<String?> = _aiRecommendationsError.asStateFlow()
+
+    private var aiRecommendationsJob: Job? = null
+
     private val _selectedPlaylistSongs = MutableStateFlow<PlaylistPage?>(null)
     val selectedPlaylistSongs: StateFlow<PlaylistPage?> = _selectedPlaylistSongs.asStateFlow()
 
@@ -259,9 +271,21 @@ class StreamViewModel : ViewModel() {
         }
     }
 
+    private fun searchHistoryKey(): String =
+        "queries_${com.frito.music.data.repository.YouTubeLoginManager.getActiveAccountStorageKey()}"
+
     fun loadSearchHistory(context: android.content.Context) {
         val sp = context.applicationContext.getSharedPreferences("frito_stream_search_history", android.content.Context.MODE_PRIVATE)
-        val raw = sp.getString("queries", "").orEmpty()
+        val scopedKey = searchHistoryKey()
+        val raw = sp.getString(scopedKey, null) ?: run {
+            if (!sp.getBoolean("legacy_migrated_v2", false)) {
+                val legacy = sp.getString("queries", "").orEmpty()
+                if (legacy.isNotBlank()) {
+                    sp.edit().putString(scopedKey, legacy).putBoolean("legacy_migrated_v2", true).apply()
+                }
+                legacy
+            } else ""
+        }
         _searchHistory.value = raw.split("\n").map { it.trim() }.filter { it.isNotBlank() }.take(12)
     }
 
@@ -272,7 +296,7 @@ class StreamViewModel : ViewModel() {
         _searchHistory.value = updated
         context.applicationContext.getSharedPreferences("frito_stream_search_history", android.content.Context.MODE_PRIVATE)
             .edit()
-            .putString("queries", updated.joinToString("\n"))
+            .putString(searchHistoryKey(), updated.joinToString("\n"))
             .apply()
     }
 
@@ -281,8 +305,112 @@ class StreamViewModel : ViewModel() {
         _searchHistory.value = updated
         context.applicationContext.getSharedPreferences("frito_stream_search_history", android.content.Context.MODE_PRIVATE)
             .edit()
-            .putString("queries", updated.joinToString("\n"))
+            .putString(searchHistoryKey(), updated.joinToString("\n"))
             .apply()
+    }
+
+    /**
+     * Limpia de inmediato todo el estado en memoria (home, historial, cachés, búsquedas y listas)
+     * al cambiar entre cuentas para garantizar aislamiento 100% sin mezclar datos.
+     */
+    fun resetAndReloadForAccountSwitch(context: android.content.Context) {
+        searchJob?.cancel()
+        suggestionJob?.cancel()
+        prefetchJob?.cancel()
+        lastHomeContentTime = 0L
+
+        _homeShelves.value = emptyList()
+        _homePage.value = null
+        _explorePage.value = null
+        _recentlyPlayed.value = StreamHistoryManager.recentSongs.value
+        _tasteProfile.value = null
+        _userPlaylists.value = emptyList()
+        _featuredPlaylists.value = emptyList()
+        _selectedPlaylistSongs.value = null
+        _searchResults.value = null
+        _artistResults.value = null
+        _playlistResults.value = null
+        _searchQuery.value = ""
+        _searchSuggestions.value = emptyList()
+        _errorMessage.value = null
+        _paginatedArtists.value = emptyList()
+        _paginatedAlbums.value = emptyList()
+        _paginatedVideos.value = emptyList()
+        artistPagesCache.clear()
+        albumPagesCache.clear()
+        playlistPagesCache.clear()
+        seenArtistIds.clear()
+        artistDiscoveryQueue.clear()
+
+        loadSearchHistory(context)
+        aiRecommendationsJob?.cancel()
+        _aiRecommendations.value = null
+        _aiRecommendationsError.value = null
+        _isLoadingAiRecommendations.value = false
+
+        if (com.frito.music.data.repository.YouTubeLoginManager.isLoggedIn.value) {
+            loadHomeContent(forceRefresh = true)
+            loadAiRecommendationsIfEnabled(context, forceRefresh = false)
+        }
+    }
+
+    /**
+     * Carga o genera recomendaciones personalizadas mediante FritoMusic IA (BYOK).
+     * Respeta el aislamiento multi-cuenta y usa caché de 24h para cuidar los tokens del usuario.
+     */
+    fun loadAiRecommendationsIfEnabled(context: android.content.Context, forceRefresh: Boolean = false) {
+        com.frito.music.data.ai.FritoAiManager.init(context)
+        val cfg = com.frito.music.data.ai.FritoAiManager.config.value
+        if (!cfg.isRecommendationsActive) {
+            aiRecommendationsJob?.cancel()
+            _aiRecommendations.value = null
+            _aiRecommendationsError.value = null
+            _isLoadingAiRecommendations.value = false
+            return
+        }
+
+        if (!forceRefresh) {
+            val cached = com.frito.music.data.ai.FritoAiManager.loadCachedRecommendations(context, allowExpired = false)
+            if (cached != null) {
+                _aiRecommendations.value = cached
+                _aiRecommendationsError.value = null
+                return
+            }
+        }
+
+        if (_isLoadingAiRecommendations.value && !forceRefresh) return
+
+        aiRecommendationsJob?.cancel()
+        aiRecommendationsJob = viewModelScope.launch {
+            _isLoadingAiRecommendations.value = true
+            _aiRecommendationsError.value = null
+
+            val recent = (_recentlyPlayed.value + StreamHistoryManager.recentSongs.value).distinctBy { it.id }
+            val favArtists = (FavoriteArtistsManager.favoriteArtists.value.map { it.title } +
+                SubscriptionsManager.subscribedArtists.value.map { it.title }).distinct()
+            val extraSeeds = _homeShelves.value
+                .flatMap { it.items }
+                .filterIsInstance<SongItem>()
+                .take(10)
+
+            val result = com.frito.music.data.ai.FritoAiManager.generateRecommendations(
+                context = context,
+                recentSongs = recent,
+                favoriteArtists = favArtists,
+                extraSeedSongs = extraSeeds
+            )
+
+            result.fold(
+                onSuccess = { bundle ->
+                    _aiRecommendations.value = bundle
+                    _aiRecommendationsError.value = null
+                },
+                onFailure = { err ->
+                    _aiRecommendationsError.value = err.message ?: "Error generando recomendaciones con IA"
+                }
+            )
+            _isLoadingAiRecommendations.value = false
+        }
     }
 
     fun search(query: String) {
@@ -1392,4 +1520,344 @@ class StreamViewModel : ViewModel() {
             }
         }
     }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // EXPLORAR: ESTADOS DE ÁNIMO, MOMENTOS Y GÉNEROS MUSICALES (YOUTUBE MUSIC)
+    // ════════════════════════════════════════════════════════════════════════
+
+    data class ExploreCategoryCard(
+        val id: String,
+        val title: String,
+        val sectionTitle: String,
+        val accentColorHex: Long,
+        val browseId: String? = null,
+        val params: String? = null,
+        val fallbackSubShelves: List<Pair<String, String>> = emptyList(),
+        val coverImageUrl: String? = null,
+        val coverSubtitle: String? = null
+    )
+
+    data class ExploreCategoryShelf(
+        val title: String,
+        val items: List<YTItem>
+    )
+
+    private val _exploreCategories = MutableStateFlow<List<ExploreCategoryCard>>(emptyList())
+    val exploreCategories: StateFlow<List<ExploreCategoryCard>> = _exploreCategories.asStateFlow()
+
+    private val _isLoadingExploreCategories = MutableStateFlow(false)
+    val isLoadingExploreCategories: StateFlow<Boolean> = _isLoadingExploreCategories.asStateFlow()
+
+    private val _selectedExploreCategory = MutableStateFlow<ExploreCategoryCard?>(null)
+    val selectedExploreCategory: StateFlow<ExploreCategoryCard?> = _selectedExploreCategory.asStateFlow()
+
+    private val _exploreCategoryShelves = MutableStateFlow<List<ExploreCategoryShelf>>(emptyList())
+    val exploreCategoryShelves: StateFlow<List<ExploreCategoryShelf>> = _exploreCategoryShelves.asStateFlow()
+
+    private val _isLoadingExploreCategoryDetail = MutableStateFlow(false)
+    val isLoadingExploreCategoryDetail: StateFlow<Boolean> = _isLoadingExploreCategoryDetail.asStateFlow()
+
+    private val exploreCategoryShelvesCache = mutableMapOf<String, List<ExploreCategoryShelf>>()
+    private val exploreCoverCache = mutableMapOf<String, Pair<String, String>>() // id -> (thumbUrl, subtitle)
+    private var exploreHydrationJob: Job? = null
+    private var exploreDetailJob: Job? = null
+
+    fun loadExploreCategories(forceRefresh: Boolean = false) {
+        if (!forceRefresh && _exploreCategories.value.isNotEmpty()) return
+        viewModelScope.launch {
+            _isLoadingExploreCategories.value = true
+            val paletteFallback = listOf(
+                0xFF6B8DD6L, 0xFF8C8C8CL, 0xFF6C3CE9L, 0xFFB85A2AL,
+                0xFFD4B844L, 0xFFA463F2L, 0xFF4A4E5AL, 0xFF1E78D6L,
+                0xFF158A3CL, 0xFFC41E22L, 0xFFE11D74L, 0xFF0D9488L,
+                0xFFEA580CL, 0xFF4F46E5L, 0xFF9333EAL, 0xFF0284C7L
+            )
+
+            val remoteSections = withContext(Dispatchers.IO) {
+                YouTubeRepository.getMoodsAndGenres().getOrNull().orEmpty()
+            }
+
+            val builtCards: List<ExploreCategoryCard> = if (remoteSections.isNotEmpty()) {
+                var colorIdx = 0
+                remoteSections.flatMap { section ->
+                    section.items.map { item ->
+                        val fallbackColor = paletteFallback[colorIdx % paletteFallback.size]
+                        colorIdx++
+                        val rawColor = item.stripeColor
+                        val effectiveColor = if (rawColor != 0L) (rawColor or 0xFF000000L) else fallbackColor
+                        val id = "${item.endpoint.browseId}_${item.endpoint.params.orEmpty()}_${item.title}"
+                        val cachedCover = exploreCoverCache[id]
+                        ExploreCategoryCard(
+                            id = id,
+                            title = item.title,
+                            sectionTitle = section.title,
+                            accentColorHex = effectiveColor,
+                            browseId = item.endpoint.browseId,
+                            params = item.endpoint.params,
+                            coverImageUrl = cachedCover?.first,
+                            coverSubtitle = cachedCover?.second
+                        )
+                    }
+                }.distinctBy { it.title.lowercase() }
+            } else {
+                buildCuratedFallbackCategories().map { card ->
+                    val cachedCover = exploreCoverCache[card.id]
+                    if (cachedCover != null) card.copy(coverImageUrl = cachedCover.first, coverSubtitle = cachedCover.second)
+                    else card
+                }
+            }
+
+            _exploreCategories.value = builtCards
+            _isLoadingExploreCategories.value = false
+
+            // Hidratar portadas reales de fondo para que cada tarjeta luzca visualmente como Apple Music
+            hydrateExploreCardCovers(builtCards)
+        }
+    }
+
+    private fun hydrateExploreCardCovers(cards: List<ExploreCategoryCard>) {
+        exploreHydrationJob?.cancel()
+        exploreHydrationJob = viewModelScope.launch(Dispatchers.IO) {
+            val sem = Semaphore(3)
+            coroutineScope {
+                cards.take(24).forEach { card ->
+                    if (!card.coverImageUrl.isNullOrBlank()) return@forEach
+                    launch {
+                        sem.withPermit {
+                            val firstPlaylist = YouTubeRepository.searchFeaturedPlaylists("${card.title} playlist")
+                                .getOrNull()
+                                ?.firstOrNull { !it.thumbnail.isNullOrBlank() }
+                            val thumb = firstPlaylist?.thumbnail
+                            if (!thumb.isNullOrBlank()) {
+                                val sub = firstPlaylist.title.take(26)
+                                exploreCoverCache[card.id] = thumb to sub
+                                _exploreCategories.value = _exploreCategories.value.map { current ->
+                                    if (current.id == card.id) {
+                                        current.copy(coverImageUrl = thumb, coverSubtitle = sub)
+                                    } else current
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun openExploreCategory(category: ExploreCategoryCard) {
+        _selectedExploreCategory.value = category
+        val cached = exploreCategoryShelvesCache[category.id]
+        if (!cached.isNullOrEmpty()) {
+            _exploreCategoryShelves.value = cached
+            _isLoadingExploreCategoryDetail.value = false
+            return
+        }
+        exploreDetailJob?.cancel()
+        exploreDetailJob = viewModelScope.launch {
+            _isLoadingExploreCategoryDetail.value = true
+            _exploreCategoryShelves.value = emptyList()
+
+            val resolvedShelves = withContext(Dispatchers.IO) {
+                val collected = mutableListOf<ExploreCategoryShelf>()
+
+                // 1. Intentar el browse oficial de YouTube Music para esa categoría
+                if (!category.browseId.isNullOrBlank()) {
+                    val browseRes = YouTubeRepository.browseCategory(category.browseId, category.params).getOrNull()
+                    browseRes?.items?.forEach { section ->
+                        // Priorizar playlists reales (y conservar álbumes/canciones si la sección los trae)
+                        val validItems = section.items.filter { item ->
+                            item is PlaylistItem || item is AlbumItem || item is SongItem
+                        }.distinctBy { it.id }
+                        if (validItems.isNotEmpty()) {
+                            collected.add(
+                                ExploreCategoryShelf(
+                                    title = section.title?.takeIf { it.isNotBlank() } ?: "Listas de ${category.title}",
+                                    items = validItems
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // 2. Enriquecer o respaldar con sub-estantes curados de playlists reales si hay menos de 2 estantes
+                if (collected.size < 2) {
+                    val subQueries = category.fallbackSubShelves.ifEmpty {
+                        listOf(
+                            "Playlists destacadas" to "${category.title} hits playlist",
+                            "Ambiente y vibra" to "${category.title} chill lofi playlist",
+                            "Imprescindibles" to "best ${category.title} mix playlist"
+                        )
+                    }
+                    coroutineScope {
+                        val deferreds = subQueries.map { (shelfName, query) ->
+                            async {
+                                val playlists = YouTubeRepository.searchFeaturedPlaylists(query)
+                                    .getOrNull().orEmpty().take(12)
+                                if (playlists.isNotEmpty()) {
+                                    ExploreCategoryShelf(title = shelfName, items = playlists)
+                                } else null
+                            }
+                        }
+                        deferreds.mapNotNull { it.await() }.forEach { shelf ->
+                            if (collected.none { it.title.equals(shelf.title, ignoreCase = true) }) {
+                                collected.add(shelf)
+                            }
+                        }
+                    }
+                }
+                collected
+            }
+
+            if (resolvedShelves.isNotEmpty()) {
+                exploreCategoryShelvesCache[category.id] = resolvedShelves
+                // Aprovechar la primera portada real para enriquecer también la tarjeta en la cuadrícula Explorar
+                val heroPlaylist = resolvedShelves.firstOrNull()?.items?.firstOrNull { !it.thumbnail.isNullOrBlank() }
+                if (heroPlaylist != null && !heroPlaylist.thumbnail.isNullOrBlank()) {
+                    exploreCoverCache[category.id] = heroPlaylist.thumbnail!! to heroPlaylist.title.take(26)
+                    _exploreCategories.value = _exploreCategories.value.map { c ->
+                        if (c.id == category.id && c.coverImageUrl.isNullOrBlank()) {
+                            c.copy(coverImageUrl = heroPlaylist.thumbnail, coverSubtitle = heroPlaylist.title.take(26))
+                        } else c
+                    }
+                }
+            }
+            _exploreCategoryShelves.value = resolvedShelves
+            _isLoadingExploreCategoryDetail.value = false
+        }
+    }
+
+    private fun buildCuratedFallbackCategories(): List<ExploreCategoryCard> = listOf(
+        ExploreCategoryCard(
+            id = "curated_calma",
+            title = "Calma",
+            sectionTitle = "Estados de ánimo y momentos",
+            accentColorHex = 0xFF6B8DD6L,
+            fallbackSubShelves = listOf(
+                "Para relajarse" to "relaxing chill acoustic playlist",
+                "Cafetería y paz" to "coffee shop chill playlist",
+                "Atardecer tranquilo" to "calm evening acoustic playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_concentracion",
+            title = "Concentración",
+            sectionTitle = "Estados de ánimo y momentos",
+            accentColorHex = 0xFF7D8590L,
+            fallbackSubShelves = listOf(
+                "Flotando" to "lofi beats deep chill study playlist",
+                "Música clásica" to "classical music for focus studying playlist",
+                "Canciones tranquilas" to "ambient instrumental focus work playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_dormir",
+            title = "Dormir",
+            sectionTitle = "Estados de ánimo y momentos",
+            accentColorHex = 0xFF6C3CE9L,
+            fallbackSubShelves = listOf(
+                "Sueño profundo" to "deep sleep ambient music playlist",
+                "Piano nocturno" to "soft piano for sleeping playlist",
+                "Lluvia y descanso" to "calm rain sounds sleep music playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_ejercicio",
+            title = "Ejercicio",
+            sectionTitle = "Estados de ánimo y momentos",
+            accentColorHex = 0xFFB85A2AL,
+            fallbackSubShelves = listOf(
+                "Modo Bestia" to "workout gym hip hop phonk motivation playlist",
+                "Cardio & Running" to "running workout high energy pop edm playlist",
+                "Entrenamiento pesado" to "rock metal gym workout playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_energia",
+            title = "Energía",
+            sectionTitle = "Estados de ánimo y momentos",
+            accentColorHex = 0xFFD4B844L,
+            fallbackSubShelves = listOf(
+                "Buen humor" to "feel good upbeat pop hits playlist",
+                "Subidón electrónico" to "electronic dance upbeat energy playlist",
+                "Clásicos con fuerza" to "energetic rock hits playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_fiesta",
+            title = "Fiesta",
+            sectionTitle = "Estados de ánimo y momentos",
+            accentColorHex = 0xFFA463F2L,
+            fallbackSubShelves = listOf(
+                "Fiesta Latina" to "reggaeton fiesta latina perreo playlist",
+                "Club & Dance" to "party dance club hits playlist",
+                "Clásicos de rumba" to "fiesta clasicos latinos salsa merengue playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_gaming",
+            title = "Gaming",
+            sectionTitle = "Estados de ánimo y momentos",
+            accentColorHex = 0xFF4B5563L,
+            fallbackSubShelves = listOf(
+                "Gaming Hits" to "gaming music edm phonk trap playlist",
+                "Synthwave & Cyber" to "cyberpunk synthwave gaming playlist",
+                "Bandas sonoras épicas" to "epic video game soundtracks playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_romance",
+            title = "Romance",
+            sectionTitle = "Estados de ánimo y momentos",
+            accentColorHex = 0xFFC41E22L,
+            fallbackSubShelves = listOf(
+                "Baladas románticas" to "romantic ballads love songs español playlist",
+                "Noche íntima R&B" to "romantic r&b slow jams playlist",
+                "Acústico de amor" to "acoustic love songs playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_pop",
+            title = "Pop",
+            sectionTitle = "Géneros",
+            accentColorHex = 0xFFE11D74L,
+            fallbackSubShelves = listOf(
+                "Éxitos Pop" to "top pop hits playlist",
+                "Pop en Español" to "pop latino exitos playlist",
+                "Indie Pop" to "indie pop chill hits playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_rock_metal",
+            title = "Rock & Metal",
+            sectionTitle = "Géneros",
+            accentColorHex = 0xFF991B1BL,
+            fallbackSubShelves = listOf(
+                "Rock Alternativo" to "alternative rock 2000s hits playlist",
+                "Metal & Heavy" to "modern metalcore heavy metal hits playlist",
+                "Rock en Español" to "rock en español clasicos playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_hiphop",
+            title = "Hip-Hop & Trap",
+            sectionTitle = "Géneros",
+            accentColorHex = 0xFFEA580CL,
+            fallbackSubShelves = listOf(
+                "Hip-Hop Global" to "hip hop rap hits playlist",
+                "Trap Latino" to "trap latino exitos playlist",
+                "Old School 90s" to "90s hip hop classics playlist"
+            )
+        ),
+        ExploreCategoryCard(
+            id = "curated_electronica",
+            title = "Electrónica",
+            sectionTitle = "Géneros",
+            accentColorHex = 0xFF0284C7L,
+            fallbackSubShelves = listOf(
+                "House & Techno" to "deep house melodic techno playlist",
+                "EDM Festival" to "edm festival hits playlist",
+                "Vaporwave & Synth" to "synthwave retrowave playlist"
+            )
+        )
+    )
 }

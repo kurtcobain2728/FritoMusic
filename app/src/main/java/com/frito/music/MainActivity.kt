@@ -106,6 +106,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("FritoMusicPrefs", android.content.Context.MODE_PRIVATE)
         val hasCompletedOnboardingInitial = prefs.getBoolean("has_completed_onboarding", false)
+        com.frito.music.data.ai.FritoAiManager.init(this)
 
         setContent {
             var showOnboarding by remember { mutableStateOf(!hasCompletedOnboardingInitial) }
@@ -128,6 +129,7 @@ class MainActivity : ComponentActivity() {
                 isDark = isDark
             ) {
                 var showYouTubeLogin by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                var isAddingAnotherYouTubeAccount by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
                 var onboardingJumpToFinalTrigger by remember { mutableIntStateOf(0) }
 
                 if (showOnboarding) {
@@ -381,6 +383,7 @@ class MainActivity : ComponentActivity() {
                         showPlayerScreen = false
                     } else if (showYouTubeLogin) {
                         showYouTubeLogin = false
+                        isAddingAnotherYouTubeAccount = false
                     } else if (currentSubScreen == null && currentTab == "inicio" && isHomeSelectionMode) {
                         homeViewModel.exitSelectionMode()
                     } else if (currentSubScreen == "playlist_detail") {
@@ -510,12 +513,16 @@ class MainActivity : ComponentActivity() {
                     // YouTube Login Screen
                     if (showYouTubeLogin) {
                         YouTubeLoginScreen(
-                            onBack = { showYouTubeLogin = false },
+                            isAddingAnotherAccount = isAddingAnotherYouTubeAccount,
+                            onBack = {
+                                showYouTubeLogin = false
+                                isAddingAnotherYouTubeAccount = false
+                            },
                             onLoginSuccess = {
                                 showYouTubeLogin = false
-                                streamViewModel.loadHomeContent(forceRefresh = true)
-                                onlineLibraryViewModel.loadOnlinePlaylists()
-                                onlineLibraryViewModel.loadLikedSongs()
+                                isAddingAnotherYouTubeAccount = false
+                                streamViewModel.resetAndReloadForAccountSwitch(context)
+                                onlineLibraryViewModel.resetAndReloadForAccountSwitch()
                             }
                         )
                     } else {
@@ -825,6 +832,7 @@ class MainActivity : ComponentActivity() {
                                         "calidades" -> StreamQualityScreen(playerViewModel = playerViewModel, onBack = { isNavigatingBack = true; currentSubScreen = null })
                                         "crossfade" -> CrossfadeSettingsScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
                                         "almacenamiento" -> StorageCacheScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
+                                        "frito_ia" -> FritoAiScreen(onBack = { isNavigatingBack = true; currentSubScreen = null })
                                         "playlist_migrate" -> PlaylistMigrateScreen(
                                             onlineLibraryViewModel = onlineLibraryViewModel,
                                             streamViewModel = streamViewModel,
@@ -955,6 +963,29 @@ class MainActivity : ComponentActivity() {
                                                 onBack = { popStreamScreen() }
                                             )
                                         }
+                                        "stream_explore" -> {
+                                            StreamExploreScreen(
+                                                streamViewModel = streamViewModel,
+                                                onCategoryClick = { category ->
+                                                    streamViewModel.openExploreCategory(category)
+                                                    pushStreamScreen(StreamNavEntry(screen = "stream_explore_category"))
+                                                },
+                                                onBack = { popStreamScreen() }
+                                            )
+                                        }
+                                        "stream_explore_category" -> {
+                                            StreamExploreCategoryScreen(
+                                                streamViewModel = streamViewModel,
+                                                playerViewModel = playerViewModel,
+                                                onPlaylistClick = { playlistId ->
+                                                    pushStreamScreen(StreamNavEntry(screen = "stream_playlist_detail", playlistId = playlistId))
+                                                },
+                                                onAlbumClick = { albumId ->
+                                                    pushStreamScreen(StreamNavEntry(screen = "stream_album_detail", albumId = albumId))
+                                                },
+                                                onBack = { popStreamScreen() }
+                                            )
+                                        }
                                         "stream_artist_videos" -> {
                                             StreamArtistVideosScreen(
                                                 artistId = selectedStreamArtistId.orEmpty(),
@@ -1024,6 +1055,7 @@ class MainActivity : ComponentActivity() {
                                                     pushStreamScreen(StreamNavEntry(screen = "stream_album_detail", albumId = albumId))
                                                 },
                                                 onNavigateToLogin = {
+                                                    isAddingAnotherYouTubeAccount = false
                                                     showYouTubeLogin = true
                                                 },
                                                 onNavigateToPlaylists = {
@@ -1046,6 +1078,28 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onNavigateToAllVideos = {
                                                     pushStreamScreen(StreamNavEntry(screen = "stream_all_videos"))
+                                                },
+                                                onNavigateToExplore = {
+                                                    pushStreamScreen(StreamNavEntry(screen = "stream_explore"))
+                                                },
+                                                onAddAccount = {
+                                                    isAddingAnotherYouTubeAccount = true
+                                                    showYouTubeLogin = true
+                                                },
+                                                onAccountChanged = {
+                                                    streamNavStack.clear()
+                                                    currentSubScreen = null
+                                                    streamViewModel.resetAndReloadForAccountSwitch(context)
+                                                    onlineLibraryViewModel.resetAndReloadForAccountSwitch()
+                                                },
+                                                onOpenSettings = {
+                                                    isNavigatingBack = false
+                                                    currentSubScreen = null
+                                                    currentTab = "mas"
+                                                },
+                                                onOpenFritoAi = {
+                                                    isNavigatingBack = false
+                                                    currentSubScreen = "frito_ia"
                                                 }
                                             )
                                             "mas" -> {
@@ -1068,7 +1122,8 @@ class MainActivity : ComponentActivity() {
                                                     onNavigateToRecap = { isNavigatingBack = false; currentSubScreen = "recap" },
                                                     onNavigateToStreamQuality = { isNavigatingBack = false; currentSubScreen = "calidades" },
                                                     onNavigateToCrossfade = { isNavigatingBack = false; currentSubScreen = "crossfade" },
-                                                    onNavigateToStorageCache = { isNavigatingBack = false; currentSubScreen = "almacenamiento" }
+                                                    onNavigateToStorageCache = { isNavigatingBack = false; currentSubScreen = "almacenamiento" },
+                                                    onNavigateToFritoAi = { isNavigatingBack = false; currentSubScreen = "frito_ia" }
                                                 )
                                             }
                                             else -> HomeScreen(homeViewModel = homeViewModel, playerViewModel = playerViewModel)
@@ -1243,7 +1298,7 @@ class MainActivity : ComponentActivity() {
                             },
                             title = {
                                 Text(
-                                    text = "Conecta YouTube Music (Recomendado)",
+                                    text = "Iniciar sesión para escuchar música por streaming",
                                     color = appColors.textPrimary,
                                     fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                                     fontSize = 18.sp
@@ -1251,7 +1306,7 @@ class MainActivity : ComponentActivity() {
                             },
                             text = {
                                 Text(
-                                    text = "Inicia sesión para desbloquear recomendaciones reales, 'Vuelve a escuchar' sincronizado, tus playlists y Me Gusta.",
+                                    text = "Inicia sesión si deseas escuchar música en streaming y sincronizar tus playlists y favoritos.\n\nNo nos hacemos responsables por el uso que los usuarios le den a la app ni a las plataformas externas. Iniciar sesión es completamente opcional y no es obligatorio para usar la app.",
                                     color = appColors.textSecondary,
                                     fontSize = 13.5.sp,
                                     lineHeight = 19.sp
