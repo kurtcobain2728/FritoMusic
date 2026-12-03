@@ -45,6 +45,7 @@ fun AddToYouTubePlaylistModal(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 16.dp)
         ) {
             Text(

@@ -9,11 +9,14 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -21,8 +24,8 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
-import android.text.Layout
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.StaticLayout
@@ -31,15 +34,20 @@ import android.text.style.ForegroundColorSpan
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.frito.music.data.network.yt.PlaybackHttpClient
+import com.frito.music.data.network.yt.StreamClientUtils
 import com.frito.music.data.network.yt.YouTubeRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
 
 /**
  * Segmento de letra cronometrado (con traducción opcional) para exportar en video karaoke MP4.
@@ -70,6 +78,23 @@ object LyricVideoExporter {
     private const val FRAME_DURATION_US = 1_000_000L / VIDEO_FPS
     private const val MAX_CLIP_DURATION_MS = 30_000L
     private const val MIN_CLIP_DURATION_MS = 2_500L
+    private const val EXPORT_OVERALL_TIMEOUT_MS = 60_000L
+    private const val ENCODE_LOOP_TIMEOUT_MS = 45_000L
+    private const val DRAIN_EOS_TIMEOUT_MS = 5_000L
+    private const val DRAIN_STEP_TIMEOUT_MS = 1_500L
+    private const val DRAIN_EOS_MAX_TRY_AGAIN = 150
+    private const val STREAM_URL_RESOLVE_TIMEOUT_MS = 8_000L
+    private const val MAX_AUDIO_DOWNLOAD_BYTES = 25L * 1024L * 1024L
+    private const val AUDIO_TRANSCODE_TIMEOUT_MS = 18_000L
+    private const val AUDIO_TRANSCODE_MAX_IDLE_ITERS = 250
+
+    private val audioDownloadClient by lazy {
+        PlaybackHttpClient.client.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
+            .build()
+    }
 
     private data class EncodedAudioPacket(
         val data: ByteArray,
@@ -116,227 +141,329 @@ object LyricVideoExporter {
         var tempDownloadedAudio: File? = null
         var coverBitmap: Bitmap? = null
         var scaledCover: Bitmap? = null
+        var baseBitmap: Bitmap? = null
+        var frameBitmap: Bitmap? = null
         var videoEncoder: MediaCodec? = null
-        var inputSurface: android.view.Surface? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
+        var writtenVideoFrames = 0L
+
+        suspend fun reportProgress(pct: Float) {
+            withContext(Dispatchers.Main.immediate) {
+                onProgress(pct.coerceIn(0f, 1f))
+            }
+        }
 
         try {
-            onProgress(0.04f)
-            coverBitmap = LyricCardShareHelper.loadCoverBitmap(context, albumArtUri)
-            val (topColor, bottomColor) = LyricCardShareHelper.extractCardGradient(coverBitmap, accentColorInt)
+            withTimeoutOrNull(EXPORT_OVERALL_TIMEOUT_MS) {
+                reportProgress(0.04f)
+                coverBitmap = LyricCardShareHelper.loadCoverBitmap(context, albumArtUri)
+                val (topColor, bottomColor) = LyricCardShareHelper.extractCardGradient(coverBitmap, accentColorInt)
 
-            // 1. Preparar el fragmento exacto de audio AAC [clipStartMs, clipEndMs]
-            onProgress(0.08f)
-            val resolvedAudio = resolveLocalOrTempAudioFile(context, audioPath, videoId, shareDir)
-            tempDownloadedAudio = resolvedAudio.second
-            val preparedAudio = resolvedAudio.first?.let { source ->
-                extractOrTranscodeAudioClip(
-                    context = context,
-                    source = source,
-                    clipStartUs = clipStartMs * 1000L,
-                    clipEndUs = clipEndMs * 1000L
-                )
-            }
-            onProgress(0.20f)
-            currentCoroutineContext().ensureActive()
+                // 1. Preparar el fragmento exacto de audio AAC [clipStartMs, clipEndMs]
+                reportProgress(0.08f)
+                val resolvedAudio = resolveLocalOrTempAudioFile(context, audioPath, videoId, shareDir)
+                tempDownloadedAudio = resolvedAudio.second
+                val preparedAudio = resolvedAudio.first?.let { source ->
+                    extractOrTranscodeAudioClip(
+                        context = context,
+                        source = source,
+                        clipStartUs = clipStartMs * 1000L,
+                        clipEndUs = clipEndMs * 1000L
+                    )
+                }
+                reportProgress(0.20f)
+                currentCoroutineContext().ensureActive()
 
-            // 2. Precalcular diseño de tarjeta y tipografía (1 sola vez antes del bucle de cuadros)
-            val cardRect = RectF(50f, 118f, VIDEO_WIDTH - 50f, VIDEO_HEIGHT - 118f)
-            val padX = 44f
-            val contentWidth = (cardRect.width() - padX * 2f).toInt().coerceAtLeast(220)
-            val footerHeight = 112f
-            val bodyTopLimit = cardRect.top + 48f
-            val bodyBottomLimit = cardRect.bottom - footerHeight - 32f
-            val maxBodyHeight = (bodyBottomLimit - bodyTopLimit).coerceAtLeast(240f)
+                // 2. Precalcular diseño de tarjeta y tipografía (1 sola vez antes del bucle de cuadros)
+                val cardRect = RectF(50f, 118f, VIDEO_WIDTH - 50f, VIDEO_HEIGHT - 118f)
+                val padX = 44f
+                val contentWidth = (cardRect.width() - padX * 2f).toInt().coerceAtLeast(220)
+                val footerHeight = 112f
+                val bodyTopLimit = cardRect.top + 48f
+                val bodyBottomLimit = cardRect.bottom - footerHeight - 32f
+                val maxBodyHeight = (bodyBottomLimit - bodyTopLimit).coerceAtLeast(240f)
 
-            val hasAnyTranslation = cleanSegments.any { !it.translatedText.isNullOrBlank() }
-            var origTextSize = when {
-                cleanSegments.size >= 6 -> if (hasAnyTranslation) 26f else 30f
-                cleanSegments.size >= 4 -> if (hasAnyTranslation) 31f else 36f
-                else -> if (hasAnyTranslation) 36f else 42f
-            }
+                val hasAnyTranslation = cleanSegments.any { !it.translatedText.isNullOrBlank() }
+                var origTextSize = when {
+                    cleanSegments.size >= 6 -> if (hasAnyTranslation) 26f else 30f
+                    cleanSegments.size >= 4 -> if (hasAnyTranslation) 31f else 36f
+                    else -> if (hasAnyTranslation) 36f else 42f
+                }
 
-            var blockGap = 20f
-            var measuredHeights: List<Triple<Int, Int, Int>> = emptyList() // (origH, transH, totalH)
-            var totalBlockHeight = 0f
+                var blockGap = 20f
+                var measuredHeights: List<Triple<Int, Int, Int>> = emptyList() // (origH, transH, totalH)
+                var totalBlockHeight = 0f
 
-            for (attempt in 0 until 8) {
+                for (attempt in 0 until 8) {
+                    val transTextSize = (origTextSize * 0.62f).coerceAtLeast(16f)
+                    blockGap = (origTextSize * 0.54f).coerceIn(10f, 24f)
+                    val measureOrigPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                        textSize = origTextSize
+                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    }
+                    val measureTransPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                        textSize = transTextSize
+                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                    }
+                    val heights = cleanSegments.map { seg ->
+                        val oH = StaticLayout.Builder.obtain(seg.text, 0, seg.text.length, measureOrigPaint, contentWidth)
+                            .setLineSpacing(3f, 1.03f)
+                            .build().height
+                        val tr = seg.translatedText?.trim().orEmpty()
+                        val tH = if (tr.isNotBlank() && !tr.equals(seg.text, ignoreCase = true)) {
+                            StaticLayout.Builder.obtain(tr, 0, tr.length, measureTransPaint, contentWidth)
+                                .setLineSpacing(2f, 1.03f)
+                                .build().height
+                        } else 0
+                        Triple(oH, tH, oH + if (tH > 0) tH + 6 else 0)
+                    }
+                    val sum = heights.sumOf { it.third }.toFloat() + (heights.size - 1).coerceAtLeast(0) * blockGap
+                    measuredHeights = heights
+                    totalBlockHeight = sum
+                    if (sum <= maxBodyHeight || origTextSize <= 18f) break
+                    origTextSize -= 3f
+                }
                 val transTextSize = (origTextSize * 0.62f).coerceAtLeast(16f)
-                blockGap = (origTextSize * 0.54f).coerceIn(10f, 24f)
-                val measureOrigPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+
+                val coverSize = 84f
+                val coverLeft = cardRect.left + padX
+                val coverTop = cardRect.bottom - 38f - coverSize
+                val coverRect = RectF(coverLeft, coverTop, coverLeft + coverSize, coverTop + coverSize)
+                val loadedCover = coverBitmap
+                val renderedCover = loadedCover?.let {
+                    Bitmap.createScaledBitmap(it, coverSize.toInt(), coverSize.toInt(), true)
+                }.also { scaledCover = it }
+                val coverClipPath = Path().apply {
+                    addRoundRect(coverRect, 16f, 16f, Path.Direction.CW)
+                }
+
+                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = LinearGradient(
+                        0f, 0f, VIDEO_WIDTH * 0.35f, VIDEO_HEIGHT.toFloat(),
+                        topColor, bottomColor, Shader.TileMode.CLAMP
+                    )
+                }
+                val cardScrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(92, 12, 10, 14) }
+                val cardGlassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(42, 255, 255, 255) }
+                val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 2f
+                    color = Color.argb(40, 255, 255, 255)
+                }
+                val coverPlaceholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(65, 255, 255, 255) }
+                val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+                val metaStartX = coverRect.right + 18f
+                val metaMaxWidth = (cardRect.right - padX - metaStartX - 120f).toInt().coerceAtLeast(120)
+                val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE
+                    textSize = 25f
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                }
+                val artistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(192, 255, 255, 255)
+                    textSize = 19.5f
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                }
+                val titleLayout = StaticLayout.Builder.obtain(title, 0, title.length, titlePaint, metaMaxWidth)
+                    .setMaxLines(1)
+                    .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                    .build()
+                val artistLayout = StaticLayout.Builder.obtain(artist, 0, artist.length, artistPaint, metaMaxWidth)
+                    .setMaxLines(1)
+                    .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                    .build()
+                val brandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(170, 255, 255, 255)
+                    textSize = 18f
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    textAlign = Paint.Align.RIGHT
+                }
+                val origDrawPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     textSize = origTextSize
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 }
-                val measureTransPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                val transDrawPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     textSize = transTextSize
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
                 }
-                val heights = cleanSegments.map { seg ->
-                    val oH = StaticLayout.Builder.obtain(seg.text, 0, seg.text.length, measureOrigPaint, contentWidth)
-                        .setLineSpacing(3f, 1.03f)
-                        .build().height
-                    val tr = seg.translatedText?.trim().orEmpty()
-                    val tH = if (tr.isNotBlank() && !tr.equals(seg.text, ignoreCase = true)) {
-                        StaticLayout.Builder.obtain(tr, 0, tr.length, measureTransPaint, contentWidth)
-                            .setLineSpacing(2f, 1.03f)
-                            .build().height
-                    } else 0
-                    Triple(oH, tH, oH + if (tH > 0) tH + 6 else 0)
+
+                // Plantilla estática pre-renderizada (fondo + tarjeta + pie + carátula) para evitar
+                // redibujar y convertir toda la pantalla en cada frame.
+                val renderedBase = Bitmap.createBitmap(VIDEO_WIDTH, VIDEO_HEIGHT, Bitmap.Config.ARGB_8888)
+                baseBitmap = renderedBase
+                Canvas(renderedBase).apply {
+                    drawRect(0f, 0f, VIDEO_WIDTH.toFloat(), VIDEO_HEIGHT.toFloat(), bgPaint)
+                    drawRoundRect(cardRect, 36f, 36f, cardScrimPaint)
+                    drawRoundRect(cardRect, 36f, 36f, cardGlassPaint)
+                    drawRoundRect(cardRect, 36f, 36f, cardBorderPaint)
+
+                    if (renderedCover != null) {
+                        val save = save()
+                        clipPath(coverClipPath)
+                        drawBitmap(renderedCover, coverLeft, coverTop, bmpPaint)
+                        restoreToCount(save)
+                    } else {
+                        drawRoundRect(coverRect, 16f, 16f, coverPlaceholderPaint)
+                    }
+
+                    val metaBlockH = titleLayout.height + 4f + artistLayout.height
+                    val metaTop = coverTop + (coverSize - metaBlockH) / 2f
+                    save()
+                    translate(metaStartX, metaTop)
+                    titleLayout.draw(this)
+                    restore()
+                    save()
+                    translate(metaStartX, metaTop + titleLayout.height + 4f)
+                    artistLayout.draw(this)
+                    restore()
+                    drawText("Frito Music", cardRect.right - padX, coverRect.centerY() + 6f, brandPaint)
                 }
-                val sum = heights.sumOf { it.third }.toFloat() + (heights.size - 1).coerceAtLeast(0) * blockGap
-                measuredHeights = heights
-                totalBlockHeight = sum
-                if (sum <= maxBodyHeight || origTextSize <= 18f) break
-                origTextSize -= 3f
-            }
-            val transTextSize = (origTextSize * 0.62f).coerceAtLeast(16f)
 
-            val coverSize = 84f
-            val coverLeft = cardRect.left + padX
-            val coverTop = cardRect.bottom - 38f - coverSize
-            val coverRect = RectF(coverLeft, coverTop, coverLeft + coverSize, coverTop + coverSize)
-            if (coverBitmap != null) {
-                scaledCover = Bitmap.createScaledBitmap(coverBitmap, coverSize.toInt(), coverSize.toInt(), true)
-            }
-            val coverClipPath = Path().apply {
-                addRoundRect(coverRect, 16f, 16f, Path.Direction.CW)
-            }
+                val workingFrameBitmap = renderedBase.copy(Bitmap.Config.ARGB_8888, true)
+                frameBitmap = workingFrameBitmap
+                val frameCanvas = Canvas(workingFrameBitmap)
 
-            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = LinearGradient(
-                    0f, 0f, VIDEO_WIDTH * 0.35f, VIDEO_HEIGHT.toFloat(),
-                    topColor, bottomColor, Shader.TileMode.CLAMP
-                )
-            }
-            val cardScrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(92, 12, 10, 14) }
-            val cardGlassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(42, 255, 255, 255) }
-            val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2f
-                color = Color.argb(40, 255, 255, 255)
-            }
-            val coverPlaceholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(65, 255, 255, 255) }
-            val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-            val metaStartX = coverRect.right + 18f
-            val metaMaxWidth = (cardRect.right - padX - metaStartX - 120f).toInt().coerceAtLeast(120)
-            val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                textSize = 25f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            }
-            val artistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(192, 255, 255, 255)
-                textSize = 19.5f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-            }
-            val titleLayout = StaticLayout.Builder.obtain(title, 0, title.length, titlePaint, metaMaxWidth)
-                .setMaxLines(1)
-                .setEllipsize(android.text.TextUtils.TruncateAt.END)
-                .build()
-            val artistLayout = StaticLayout.Builder.obtain(artist, 0, artist.length, artistPaint, metaMaxWidth)
-                .setMaxLines(1)
-                .setEllipsize(android.text.TextUtils.TruncateAt.END)
-                .build()
-            val brandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(170, 255, 255, 255)
-                textSize = 18f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                textAlign = Paint.Align.RIGHT
-            }
-            val origDrawPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = origTextSize
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            }
-            val transDrawPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = transTextSize
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-            }
-
-            // 3. Configurar codificador H.264 + MediaMuxer
-            val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, VIDEO_WIDTH, VIDEO_HEIGHT).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE)
-                setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                val lumaSize = VIDEO_WIDTH * VIDEO_HEIGHT
+                val chromaSize = (VIDEO_WIDTH / 2) * (VIDEO_HEIGHT / 2)
+                val baseY = ByteArray(lumaSize)
+                val baseU = ByteArray(chromaSize)
+                val baseV = ByteArray(chromaSize)
+                run {
+                    val fullPixels = IntArray(lumaSize)
+                    renderedBase.getPixels(fullPixels, 0, VIDEO_WIDTH, 0, 0, VIDEO_WIDTH, VIDEO_HEIGHT)
+                    argbToYuv420DirtyRect(
+                        dirtyPixels = fullPixels,
+                        dirtyLeft = 0,
+                        dirtyTop = 0,
+                        dirtyWidth = VIDEO_WIDTH,
+                        dirtyHeight = VIDEO_HEIGHT,
+                        frameWidth = VIDEO_WIDTH,
+                        outY = baseY,
+                        outU = baseU,
+                        outV = baseV
+                    )
                 }
-            }
-            videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            }
-            inputSurface = videoEncoder.createInputSurface()
-            videoEncoder.start()
 
-            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            var videoTrackIndex = -1
-            var audioTrackIndex = -1
-            var writtenVideoFrames = 0L
-            val bufferInfo = MediaCodec.BufferInfo()
+                val workY = ByteArray(lumaSize)
+                val workU = ByteArray(chromaSize)
+                val workV = ByteArray(chromaSize)
 
-            fun drainVideoEncoder(endOfStream: Boolean) {
-                val enc = videoEncoder ?: return
-                val mx = muxer ?: return
-                if (endOfStream) {
-                    enc.signalEndOfInputStream()
+                val dirtyLeft = ((cardRect.left + padX - 4f).toInt().coerceAtLeast(0)) and -2
+                val dirtyTop = ((bodyTopLimit - 8f).toInt().coerceAtLeast(0)) and -2
+                val dirtyRight = (((cardRect.right - padX + 4f).toInt().coerceAtMost(VIDEO_WIDTH) + 1) and -2)
+                    .coerceAtMost(VIDEO_WIDTH)
+                val dirtyBottom = (((bodyBottomLimit + 24f).toInt().coerceAtMost(VIDEO_HEIGHT) + 1) and -2)
+                    .coerceAtMost(VIDEO_HEIGHT)
+                val dirtyW = (dirtyRight - dirtyLeft).coerceAtLeast(0)
+                val dirtyH = (dirtyBottom - dirtyTop).coerceAtLeast(0)
+                val dirtyAndroidRect = Rect(dirtyLeft, dirtyTop, dirtyRight, dirtyBottom)
+                val dirtyPixels = IntArray(dirtyW * dirtyH)
+
+                // 3. Configurar codificador H.264 con entrada YUV420Flexible (sin Surface.lockCanvas) + MediaMuxer
+                val videoFormat = createAvcVideoFormat()
+                val encoderCandidates = findAvcYuvEncoderCandidates()
+                var candidateCursor = 0
+                fun openNextEncoder(): MediaCodec {
+                    while (candidateCursor < encoderCandidates.size) {
+                        val name = encoderCandidates[candidateCursor++]
+                        val opened = runCatching { configureAndStartAvcEncoder(name, videoFormat) }.getOrNull()
+                        if (opened != null) return opened
+                    }
+                    return configureAndStartAvcEncoder(null, videoFormat)
                 }
-                while (true) {
-                    val outIdx = enc.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
-                    when {
-                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            if (!endOfStream) break
-                        }
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            if (!muxerStarted) {
-                                videoTrackIndex = mx.addTrack(enc.outputFormat)
-                                if (preparedAudio != null) {
-                                    audioTrackIndex = mx.addTrack(preparedAudio.format)
-                                }
-                                mx.start()
-                                muxerStarted = true
-                            }
-                        }
-                        outIdx >= 0 -> {
-                            val encodedData = enc.getOutputBuffer(outIdx)
-                            if (encodedData != null) {
-                                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                                    bufferInfo.size = 0
-                                }
-                                if (bufferInfo.size > 0 && muxerStarted && videoTrackIndex >= 0) {
-                                    encodedData.position(bufferInfo.offset)
-                                    encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                                    // Sello determinista exacto a 30fps para sincronía 1.00x perfecta con el audio
-                                    bufferInfo.presentationTimeUs = writtenVideoFrames * FRAME_DURATION_US
-                                    mx.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
-                                    writtenVideoFrames++
+                videoEncoder = openNextEncoder()
+
+                val activeMuxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    .also { muxer = it }
+                var videoTrackIndex = -1
+                var audioTrackIndex = -1
+                val bufferInfo = MediaCodec.BufferInfo()
+
+                suspend fun drainVideoEncoder(endOfStream: Boolean) {
+                    val enc = videoEncoder ?: return
+                    val mx = activeMuxer
+                    val deadlineMs = SystemClock.elapsedRealtime() + if (endOfStream) DRAIN_EOS_TIMEOUT_MS else DRAIN_STEP_TIMEOUT_MS
+                    var consecutiveTryAgain = 0
+                    val waitUs = if (endOfStream) 10_000L else 0L
+
+                    while (SystemClock.elapsedRealtime() < deadlineMs) {
+                        currentCoroutineContext().ensureActive()
+                        val outIdx = enc.dequeueOutputBuffer(bufferInfo, waitUs)
+                        when {
+                            outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                                if (!endOfStream) break
+                                consecutiveTryAgain++
+                                if (consecutiveTryAgain >= DRAIN_EOS_MAX_TRY_AGAIN) {
+                                    Log.w(TAG, "Timeout esperando EOS del codificador de video")
+                                    break
                                 }
                             }
-                            enc.releaseOutputBuffer(outIdx, false)
-                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                consecutiveTryAgain = 0
+                                if (!muxerStarted) {
+                                    videoTrackIndex = mx.addTrack(enc.outputFormat)
+                                    if (preparedAudio != null) {
+                                        audioTrackIndex = mx.addTrack(preparedAudio.format)
+                                    }
+                                    mx.start()
+                                    muxerStarted = true
+                                }
+                            }
+                            outIdx >= 0 -> {
+                                consecutiveTryAgain = 0
+                                val encodedData = enc.getOutputBuffer(outIdx)
+                                if (encodedData != null) {
+                                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                        bufferInfo.size = 0
+                                    }
+                                    if (bufferInfo.size > 0 && muxerStarted && videoTrackIndex >= 0) {
+                                        encodedData.position(bufferInfo.offset)
+                                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                                        // Sello determinista exacto a 30fps para sincronía 1.00x perfecta con el audio
+                                        bufferInfo.presentationTimeUs = writtenVideoFrames * FRAME_DURATION_US
+                                        mx.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
+                                        writtenVideoFrames++
+                                    }
+                                }
+                                enc.releaseOutputBuffer(outIdx, false)
+                                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                            }
                         }
                     }
                 }
-            }
 
-            // 4. Renderizar cada cuadro a 30fps con barrido karaoke bilingüe
-            val textStartX = cardRect.left + padX
-            val blockStartY = bodyTopLimit + ((maxBodyHeight - totalBlockHeight) / 2f).coerceAtLeast(0f)
+                // 4. Renderizar cada cuadro en memoria y enviarlo por Image YUV420 al codificador
+                val textStartX = cardRect.left + padX
+                val blockStartY = bodyTopLimit + ((maxBodyHeight - totalBlockHeight) / 2f).coerceAtLeast(0f)
+                val encodeStartMs = SystemClock.elapsedRealtime()
 
-            for (frameIdx in 0 until totalFrames) {
-                if (frameIdx % 10 == 0) currentCoroutineContext().ensureActive()
-                val timeMs = clipStartMs + (frameIdx * 1000L) / VIDEO_FPS
+                suspend fun dequeueInputBufferBounded(enc: MediaCodec, allowDrain: Boolean): Int {
+                    val waitStart = SystemClock.elapsedRealtime()
+                    while (SystemClock.elapsedRealtime() - waitStart < 4_000L &&
+                        SystemClock.elapsedRealtime() - encodeStartMs < ENCODE_LOOP_TIMEOUT_MS
+                    ) {
+                        currentCoroutineContext().ensureActive()
+                        val idx = enc.dequeueInputBuffer(10_000L)
+                        if (idx >= 0) return idx
+                        if (allowDrain) drainVideoEncoder(endOfStream = false)
+                    }
+                    return -1
+                }
 
-                val canvas = inputSurface.lockCanvas(null)
-                try {
-                    // Fondo degradado + tarjeta translúcida
-                    canvas.drawRect(0f, 0f, VIDEO_WIDTH.toFloat(), VIDEO_HEIGHT.toFloat(), bgPaint)
-                    canvas.drawRoundRect(cardRect, 36f, 36f, cardScrimPaint)
-                    canvas.drawRoundRect(cardRect, 36f, 36f, cardGlassPaint)
-                    canvas.drawRoundRect(cardRect, 36f, 36f, cardBorderPaint)
+                for (frameIdx in 0 until totalFrames) {
+                    currentCoroutineContext().ensureActive()
+                    if (SystemClock.elapsedRealtime() - encodeStartMs >= ENCODE_LOOP_TIMEOUT_MS) {
+                        Log.w(TAG, "Limite de tiempo alcanzado en bucle de codificacion de video")
+                        break
+                    }
+                    val timeMs = clipStartMs + (frameIdx * 1000L) / VIDEO_FPS
 
-                    // Dibujar todas las líneas con barrido progresivo en la línea activa
+                    // Restaurar únicamente la región del texto sobre frameBitmap y dibujar las letras karaoke
+                    if (dirtyW > 0 && dirtyH > 0) {
+                        frameCanvas.drawBitmap(renderedBase, dirtyAndroidRect, dirtyAndroidRect, null)
+                    }
                     var drawY = blockStartY
                     cleanSegments.forEachIndexed { idx, seg ->
                         val (oH, tH, _) = measuredHeights[idx]
@@ -357,10 +484,10 @@ object LyricVideoExporter {
                             val origLayout = StaticLayout.Builder.obtain(
                                 origSpannable, 0, origSpannable.length, origDrawPaint, contentWidth
                             ).setLineSpacing(3f, 1.03f).build()
-                            canvas.save()
-                            canvas.translate(textStartX, drawY)
-                            origLayout.draw(canvas)
-                            canvas.restore()
+                            frameCanvas.save()
+                            frameCanvas.translate(textStartX, drawY)
+                            origLayout.draw(frameCanvas)
+                            frameCanvas.restore()
                             drawY += oH
 
                             val tr = seg.translatedText?.trim().orEmpty()
@@ -379,81 +506,338 @@ object LyricVideoExporter {
                                 val transLayout = StaticLayout.Builder.obtain(
                                     transSpannable, 0, transSpannable.length, transDrawPaint, contentWidth
                                 ).setLineSpacing(2f, 1.03f).build()
-                                canvas.save()
-                                canvas.translate(textStartX, drawY)
-                                transLayout.draw(canvas)
-                                canvas.restore()
+                                frameCanvas.save()
+                                frameCanvas.translate(textStartX, drawY)
+                                transLayout.draw(frameCanvas)
+                                frameCanvas.restore()
                                 drawY += tH
                             }
                             if (idx < cleanSegments.lastIndex) drawY += blockGap
                         }
                     }
 
-                    // Pie inferior dentro de la tarjeta (carátula + título + artista + Frito Music)
-                    if (scaledCover != null) {
-                        val save = canvas.save()
-                        canvas.clipPath(coverClipPath)
-                        canvas.drawBitmap(scaledCover, coverLeft, coverTop, bmpPaint)
-                        canvas.restoreToCount(save)
-                    } else {
-                        canvas.drawRoundRect(coverRect, 16f, 16f, coverPlaceholderPaint)
+                    System.arraycopy(baseY, 0, workY, 0, lumaSize)
+                    System.arraycopy(baseU, 0, workU, 0, chromaSize)
+                    System.arraycopy(baseV, 0, workV, 0, chromaSize)
+                    if (dirtyW > 0 && dirtyH > 0) {
+                        workingFrameBitmap.getPixels(dirtyPixels, 0, dirtyW, dirtyLeft, dirtyTop, dirtyW, dirtyH)
+                        argbToYuv420DirtyRect(
+                            dirtyPixels = dirtyPixels,
+                            dirtyLeft = dirtyLeft,
+                            dirtyTop = dirtyTop,
+                            dirtyWidth = dirtyW,
+                            dirtyHeight = dirtyH,
+                            frameWidth = VIDEO_WIDTH,
+                            outY = workY,
+                            outU = workU,
+                            outV = workV
+                        )
                     }
 
-                    val metaBlockH = titleLayout.height + 4f + artistLayout.height
-                    val metaTop = coverTop + (coverSize - metaBlockH) / 2f
-                    canvas.save()
-                    canvas.translate(metaStartX, metaTop)
-                    titleLayout.draw(canvas)
-                    canvas.restore()
-                    canvas.save()
-                    canvas.translate(metaStartX, metaTop + titleLayout.height + 4f)
-                    artistLayout.draw(canvas)
-                    canvas.restore()
-                    canvas.drawText("Frito Music", cardRect.right - padX, coverRect.centerY() + 6f, brandPaint)
-                } finally {
-                    inputSurface.unlockCanvasAndPost(canvas)
+                    var activeEnc = videoEncoder ?: break
+                    var inIdx = dequeueInputBufferBounded(activeEnc, allowDrain = true)
+                    if (inIdx < 0) {
+                        Log.w(TAG, "No se pudo obtener buffer de entrada de video en frame $frameIdx")
+                        break
+                    }
+
+                    // Consultar capacidad ANTES de llamar getInputImage(inIdx)
+                    var maxCap = activeEnc.getInputBuffer(inIdx)?.capacity() ?: (lumaSize + chromaSize * 2)
+                    var inputImage = activeEnc.getInputImage(inIdx)
+
+                    // Si un codec hardware devuelve null en el primer frame, reintentar con fallback software
+                    if (inputImage == null && frameIdx == 0 && writtenVideoFrames == 0L && !muxerStarted) {
+                        while (inputImage == null && candidateCursor < encoderCandidates.size) {
+                            Log.w(TAG, "Codec no expuso InputImage; cambiando a siguiente candidato H.264")
+                            runCatching { activeEnc.stop() }
+                            runCatching { activeEnc.release() }
+                            activeEnc = openNextEncoder()
+                            videoEncoder = activeEnc
+                            inIdx = dequeueInputBufferBounded(activeEnc, allowDrain = false)
+                            if (inIdx < 0) break
+                            maxCap = activeEnc.getInputBuffer(inIdx)?.capacity() ?: (lumaSize + chromaSize * 2)
+                            inputImage = activeEnc.getInputImage(inIdx)
+                        }
+                    }
+
+                    if (inputImage == null || inIdx < 0) {
+                        throw IllegalStateException("MediaCodec no proporciono InputImage YUV420")
+                    }
+
+                    try {
+                        writeYuv420ToInputImage(inputImage, workY, workU, workV, VIDEO_WIDTH, VIDEO_HEIGHT)
+                    } finally {
+                        inputImage.close()
+                    }
+
+                    val inFmt = runCatching { activeEnc.inputFormat }.getOrNull()
+                    val fmtStride = inFmt?.takeIf { it.containsKey(MediaFormat.KEY_STRIDE) }
+                        ?.getInteger(MediaFormat.KEY_STRIDE) ?: VIDEO_WIDTH
+                    val fmtSliceH = inFmt?.takeIf { it.containsKey(MediaFormat.KEY_SLICE_HEIGHT) }
+                        ?.getInteger(MediaFormat.KEY_SLICE_HEIGHT) ?: VIDEO_HEIGHT
+                    val stride = fmtStride.coerceAtLeast(VIDEO_WIDTH)
+                    val sliceH = fmtSliceH.coerceAtLeast(VIDEO_HEIGHT)
+                    val yuvMinSize = stride * sliceH * 3 / 2
+                    val expectedYuv = lumaSize + chromaSize * 2
+                    val queueSize = minOf(maxOf(yuvMinSize, expectedYuv), maxCap)
+
+                    activeEnc.queueInputBuffer(inIdx, 0, queueSize, frameIdx * FRAME_DURATION_US, 0)
+                    drainVideoEncoder(endOfStream = false)
+
+                    if (frameIdx % 3 == 0) {
+                        reportProgress(0.20f + 0.70f * (frameIdx.toFloat() / totalFrames.toFloat()))
+                    }
                 }
 
-                drainVideoEncoder(endOfStream = false)
-                if (frameIdx % 3 == 0) {
-                    onProgress(0.20f + 0.70f * (frameIdx.toFloat() / totalFrames.toFloat()))
+                // Señalizar EOS explícito en el buffer de entrada y drenar con timeout acotado
+                val finalEnc = videoEncoder
+                if (finalEnc != null) {
+                    val eosIdx = dequeueInputBufferBounded(finalEnc, allowDrain = true)
+                    if (eosIdx >= 0) {
+                        finalEnc.queueInputBuffer(
+                            eosIdx,
+                            0,
+                            0,
+                            totalFrames * FRAME_DURATION_US,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                    }
+                    drainVideoEncoder(endOfStream = true)
+                }
+
+                // 5. Escribir todos los paquetes de audio AAC sincronizados [0 .. clipDurationUs]
+                if (muxerStarted && audioTrackIndex >= 0 && preparedAudio != null && writtenVideoFrames > 0L) {
+                    val audioInfo = MediaCodec.BufferInfo()
+                    val maxVideoPtsUs = writtenVideoFrames * FRAME_DURATION_US
+                    var lastWrittenAudioPtsUs = -1L
+                    for (pkt in preparedAudio.packets) {
+                        if (pkt.ptsUs > maxVideoPtsUs + 200_000L) break
+                        val monotonicPts = if (lastWrittenAudioPtsUs >= 0L) {
+                            maxOf(lastWrittenAudioPtsUs + 1L, pkt.ptsUs)
+                        } else pkt.ptsUs.coerceAtLeast(0L)
+                        lastWrittenAudioPtsUs = monotonicPts
+                        val buf = ByteBuffer.wrap(pkt.data)
+                        audioInfo.set(0, pkt.data.size, monotonicPts, pkt.flags)
+                        activeMuxer.writeSampleData(audioTrackIndex, buf, audioInfo)
+                    }
+                }
+
+                if (muxerStarted && writtenVideoFrames > 0L) {
+                    activeMuxer.stop()
+                    muxerStarted = false
+                }
+                reportProgress(1.0f)
+                if (writtenVideoFrames > 0L && outFile.exists() && outFile.length() > 1024L) outFile else null
+            }.also { timedResult ->
+                if (timedResult == null) {
+                    Log.w(TAG, "Exportacion de video excedio el tiempo maximo de ${EXPORT_OVERALL_TIMEOUT_MS}ms")
+                    runCatching { outFile.delete() }
                 }
             }
-
-            drainVideoEncoder(endOfStream = true)
-
-            // 5. Escribir todos los paquetes de audio AAC sincronizados [0 .. clipDurationUs]
-            if (muxerStarted && audioTrackIndex >= 0 && preparedAudio != null) {
-                val audioInfo = MediaCodec.BufferInfo()
-                val maxVideoPtsUs = writtenVideoFrames * FRAME_DURATION_US
-                for (pkt in preparedAudio.packets) {
-                    if (pkt.ptsUs > maxVideoPtsUs + 200_000L) break
-                    val buf = ByteBuffer.wrap(pkt.data)
-                    audioInfo.set(0, pkt.data.size, pkt.ptsUs, pkt.flags)
-                    muxer.writeSampleData(audioTrackIndex, buf, audioInfo)
-                }
-            }
-
-            onProgress(1.0f)
-            if (muxerStarted) {
-                muxer.stop()
-                muxerStarted = false
-            }
-            if (outFile.exists() && outFile.length() > 1024L) outFile else null
+        } catch (ce: CancellationException) {
+            runCatching { outFile.delete() }
+            throw ce
         } catch (err: Exception) {
             Log.e(TAG, "Error exportando video de letra", err)
             runCatching { outFile.delete() }
             null
         } finally {
-            runCatching { if (muxerStarted) muxer?.stop() }
+            runCatching { if (muxerStarted && writtenVideoFrames > 0L) muxer?.stop() }
             runCatching { muxer?.release() }
             runCatching { videoEncoder?.stop() }
             runCatching { videoEncoder?.release() }
-            runCatching { inputSurface?.release() }
+            runCatching { frameBitmap?.recycle() }
+            runCatching { baseBitmap?.recycle() }
             runCatching { scaledCover?.recycle() }
             runCatching { coverBitmap?.recycle() }
             runCatching { tempDownloadedAudio?.delete() }
         }
+    }
+
+    private fun createAvcVideoFormat(): MediaFormat =
+        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, VIDEO_WIDTH, VIDEO_HEIGHT).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE)
+            setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+        }
+
+    private fun isSoftwareCodecInfo(info: MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return info.isSoftwareOnly
+        }
+        val name = info.name
+        return name.startsWith("OMX.google.", ignoreCase = true) ||
+            name.startsWith("c2.android.", ignoreCase = true) ||
+            name.contains(".sw.", ignoreCase = true)
+    }
+
+    private fun findAvcYuvEncoderCandidates(): List<String> {
+        val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
+            .getOrElse { emptyArray() }
+        val hw = mutableListOf<String>()
+        val aospSw = mutableListOf<String>()
+        val otherSw = mutableListOf<String>()
+
+        for (info in infos) {
+            if (!info.isEncoder) continue
+            val supportsAvc = info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
+            if (!supportsAvc) continue
+            val supportsYuvFlex = runCatching {
+                info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    .colorFormats
+                    .contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            }.getOrDefault(false)
+            if (!supportsYuvFlex) continue
+
+            val name = info.name
+            if (!isSoftwareCodecInfo(info)) {
+                hw.add(name)
+            } else if (name.equals("c2.android.avc.encoder", ignoreCase = true) ||
+                name.equals("OMX.google.h264.encoder", ignoreCase = true)
+            ) {
+                aospSw.add(name)
+            } else {
+                otherSw.add(name)
+            }
+        }
+        // Priorizar AOSP software conocidos al frente de los software restantes
+        aospSw.sortBy { if (it.startsWith("c2.", ignoreCase = true)) 0 else 1 }
+        return hw + aospSw + otherSw
+    }
+
+    private fun configureAndStartAvcEncoder(codecName: String?, videoFormat: MediaFormat): MediaCodec =
+        (if (codecName != null) {
+            MediaCodec.createByCodecName(codecName)
+        } else {
+            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        }).apply {
+            configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            start()
+        }
+
+    private fun writeYuv420ToInputImage(
+        image: Image,
+        yBytes: ByteArray,
+        uBytes: ByteArray,
+        vBytes: ByteArray,
+        width: Int,
+        height: Int
+    ) {
+        val planes = image.planes
+        if (planes.size < 3) throw IllegalStateException("InputImage YUV420 requiere 3 planos")
+        writePlaneData(planes[0], yBytes, width, height)
+        writePlaneData(planes[1], uBytes, width / 2, height / 2)
+        writePlaneData(planes[2], vBytes, width / 2, height / 2)
+    }
+
+    private fun writePlaneData(
+        plane: Image.Plane,
+        src: ByteArray,
+        width: Int,
+        height: Int
+    ) {
+        val buffer = plane.buffer
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        if (pixelStride == 1 && rowStride == width) {
+            buffer.position(0)
+            buffer.put(src, 0, width * height)
+            return
+        }
+        for (row in 0 until height) {
+            val srcRowOffset = row * width
+            val dstRowOffset = row * rowStride
+            if (pixelStride == 1) {
+                buffer.position(dstRowOffset)
+                buffer.put(src, srcRowOffset, width)
+            } else {
+                for (col in 0 until width) {
+                    buffer.put(dstRowOffset + col * pixelStride, src[srcRowOffset + col])
+                }
+            }
+        }
+    }
+
+    internal fun argbToYuv420DirtyRect(
+        dirtyPixels: IntArray,
+        dirtyLeft: Int,
+        dirtyTop: Int,
+        dirtyWidth: Int,
+        dirtyHeight: Int,
+        frameWidth: Int,
+        outY: ByteArray,
+        outU: ByteArray,
+        outV: ByteArray
+    ) {
+        if (dirtyWidth <= 0 || dirtyHeight <= 0) return
+        val chromaStride = frameWidth shr 1
+        for (dy in 0 until dirtyHeight) {
+            val fy = dirtyTop + dy
+            val yRowOffset = fy * frameWidth + dirtyLeft
+            val pxRowOffset = dy * dirtyWidth
+            val isEvenY = (fy and 1) == 0
+            val uvRowOffset = (fy shr 1) * chromaStride
+            for (dx in 0 until dirtyWidth) {
+                val argb = dirtyPixels[pxRowOffset + dx]
+                val r = (argb ushr 16) and 0xFF
+                val g = (argb ushr 8) and 0xFF
+                val b = argb and 0xFF
+
+                val yVal = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(16, 235)
+                outY[yRowOffset + dx] = yVal.toByte()
+
+                val fx = dirtyLeft + dx
+                if (isEvenY && (fx and 1) == 0) {
+                    val uVal = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(16, 240)
+                    val vVal = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(16, 240)
+                    val uvIdx = uvRowOffset + (fx shr 1)
+                    outU[uvIdx] = uVal.toByte()
+                    outV[uvIdx] = vVal.toByte()
+                }
+            }
+        }
+    }
+
+    internal fun isRemoteOrVirtualAudioPath(audioPath: String, videoId: String?): Boolean {
+        val trimmed = audioPath.trim()
+        if (trimmed.isEmpty()) return !videoId.isNullOrBlank()
+        return trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("fritostream://", ignoreCase = true)
+    }
+
+    internal fun extractVideoIdFromSource(audioPath: String, videoId: String?): String? {
+        videoId?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val trimmed = audioPath.trim()
+        if (trimmed.startsWith("fritostream://", ignoreCase = true)) {
+            return trimmed.substring("fritostream://".length)
+                .substringBefore('?')
+                .substringBefore('/')
+                .trim()
+                .takeIf { it.isNotEmpty() }
+        }
+        return null
+    }
+
+    internal fun buildYoutubeBoundedRangeHeader(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val host = uri.host ?: return null
+        if (!StreamClientUtils.isYouTubeMediaHost(host)) return null
+        val rawQuery = uri.rawQuery ?: return null
+        val clen = rawQuery.split('&')
+            .firstNotNullOfOrNull { pair ->
+                val eq = pair.indexOf('=')
+                if (eq > 0 && pair.substring(0, eq) == "clen") {
+                    pair.substring(eq + 1).toLongOrNull()
+                } else null
+            }
+            ?.takeIf { it > 0L }
+            ?: return null
+        return "bytes=0-${clen - 1L}"
     }
 
     private fun computeLineProgress(timeMs: Long, startMs: Long, endMs: Long): Float {
@@ -519,26 +903,52 @@ object LyricVideoExporter {
      * cuando se trata de una canción en streaming online.
      * Devuelve (dataSource: String?, tempFileToDelete: File?).
      */
-    private fun resolveLocalOrTempAudioFile(
+    private suspend fun resolveLocalOrTempAudioFile(
         context: Context,
         audioPath: String,
         videoId: String?,
         cacheDir: File
     ): Pair<String?, File?> {
-        if (audioPath.isBlank()) return null to null
-        if (!audioPath.startsWith("http://") && !audioPath.startsWith("https://")) {
-            return audioPath to null
+        if (!isRemoteOrVirtualAudioPath(audioPath, videoId)) {
+            return if (audioPath.isNotBlank()) audioPath to null else null to null
         }
-        val resolvedUrl = videoId?.let { YouTubeRepository.getLastResolvedUrl(it) } ?: audioPath
+        val effectiveVideoId = extractVideoIdFromSource(audioPath, videoId)
+        val cachedUrl = effectiveVideoId?.let { YouTubeRepository.getLastResolvedUrl(it) }
+        val resolvedUrl = when {
+            !cachedUrl.isNullOrBlank() -> cachedUrl
+            audioPath.startsWith("http://", ignoreCase = true) ||
+                audioPath.startsWith("https://", ignoreCase = true) -> audioPath
+            effectiveVideoId != null -> withTimeoutOrNull(STREAM_URL_RESOLVE_TIMEOUT_MS) {
+                YouTubeRepository.getStreamUrl(effectiveVideoId).getOrNull()
+            }
+            else -> null
+        }?.takeIf { it.isNotBlank() } ?: return null to null
+
         val tempFile = File(cacheDir, "tmp_lyric_audio_${System.currentTimeMillis()}.dat")
-        return runCatching {
-            val req = Request.Builder().url(resolvedUrl).build()
-            PlaybackHttpClient.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null to null
+        val req = Request.Builder().url(resolvedUrl).apply {
+            buildYoutubeBoundedRangeHeader(resolvedUrl)?.let { header("Range", it) }
+        }.build()
+        val call = audioDownloadClient.newCall(req)
+        return try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return null to null
                 val body = resp.body
                 FileOutputStream(tempFile).use { fos ->
                     body.byteStream().use { input ->
-                        input.copyTo(fos)
+                        val buffer = ByteArray(16 * 1024)
+                        var totalWritten = 0L
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            if (totalWritten + read > MAX_AUDIO_DOWNLOAD_BYTES) {
+                                Log.w(TAG, "Audio temporal excedio $MAX_AUDIO_DOWNLOAD_BYTES bytes; deteniendo descarga")
+                                break
+                            }
+                            fos.write(buffer, 0, read)
+                            totalWritten += read
+                        }
                     }
                 }
             }
@@ -548,7 +958,12 @@ object LyricVideoExporter {
                 tempFile.delete()
                 null to null
             }
-        }.getOrElse { err ->
+        } catch (ce: CancellationException) {
+            call.cancel()
+            runCatching { tempFile.delete() }
+            throw ce
+        } catch (err: Exception) {
+            call.cancel()
             Log.w(TAG, "No se pudo descargar el audio online para el video de letra: ${err.message}")
             runCatching { tempFile.delete() }
             null to null
@@ -561,7 +976,7 @@ object LyricVideoExporter {
      * - Si es MP3, FLAC, Opus, Vorbis o WAV: decodifica a PCM y recodifica a AAC-LC 192 kbps
      *   para máxima compatibilidad con WhatsApp, Instagram y Galería Android.
      */
-    private fun extractOrTranscodeAudioClip(
+    private suspend fun extractOrTranscodeAudioClip(
         context: Context,
         source: String,
         clipStartUs: Long,
@@ -569,6 +984,7 @@ object LyricVideoExporter {
     ): PreparedAudioTrack? {
         val extractor = MediaExtractor()
         return try {
+            currentCoroutineContext().ensureActive()
             if (source.startsWith("content://")) {
                 extractor.setDataSource(context, Uri.parse(source), null)
             } else if (source.startsWith("file://")) {
@@ -599,6 +1015,7 @@ object LyricVideoExporter {
                 val buf = ByteBuffer.allocate(256 * 1024)
                 var firstPtsUs = -1L
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     buf.clear()
                     val size = extractor.readSampleData(buf, 0)
                     if (size < 0) break
@@ -606,13 +1023,17 @@ object LyricVideoExporter {
                     if (sampleTime > clipEndUs) break
                     if (sampleTime >= clipStartUs) {
                         if (firstPtsUs < 0L) firstPtsUs = sampleTime
+                        val rawPts = (sampleTime - firstPtsUs).coerceAtLeast(0L)
+                        val ptsUs = if (packets.isNotEmpty()) {
+                            maxOf(packets.last().ptsUs + 1L, rawPts)
+                        } else rawPts
                         val bytes = ByteArray(size)
                         buf.position(0)
                         buf.get(bytes)
                         val flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
                             MediaCodec.BUFFER_FLAG_KEY_FRAME
                         } else 0
-                        packets.add(EncodedAudioPacket(bytes, (sampleTime - firstPtsUs).coerceAtLeast(0L), flags))
+                        packets.add(EncodedAudioPacket(bytes, ptsUs, flags))
                     }
                     if (!extractor.advance()) break
                 }
@@ -620,6 +1041,8 @@ object LyricVideoExporter {
             } else {
                 transcodeToAacClip(extractor, srcFormat, srcMime, clipStartUs, clipEndUs)
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (err: Exception) {
             Log.w(TAG, "No se pudo preparar la pista de audio: ${err.message}")
             null
@@ -628,7 +1051,7 @@ object LyricVideoExporter {
         }
     }
 
-    private fun transcodeToAacClip(
+    private suspend fun transcodeToAacClip(
         extractor: MediaExtractor,
         srcFormat: MediaFormat,
         srcMime: String,
@@ -638,23 +1061,18 @@ object LyricVideoExporter {
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
         return try {
-            val sampleRate = srcFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            val channelCount = srcFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+            var sampleRate = if (srcFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                srcFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
+            } else 44_100
+            var channelCount = if (srcFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                srcFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+            } else 2
 
-            decoder = MediaCodec.createDecoderByType(srcMime).apply {
+            val dec = MediaCodec.createDecoderByType(srcMime).apply {
                 configure(srcFormat, null, null, 0)
                 start()
             }
-
-            val aacFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 128 * 1024)
-            }
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-                configure(aacFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
-            }
+            decoder = dec
 
             // Buscar ligeramente antes del inicio del clip para que el decodificador estabilice
             extractor.seekTo((clipStartUs - 200_000L).coerceAtLeast(0L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -664,22 +1082,43 @@ object LyricVideoExporter {
             val packets = mutableListOf<EncodedAudioPacket>()
             var encoderOutputFormat: MediaFormat? = null
             var extractorDone = false
+            var needDecoderEos = false
             var decoderDone = false
             var encoderInputEosSent = false
             var encoderDone = false
             var totalPcmFramesFed = 0L
-            val bytesPerFrame = (channelCount * 2).coerceAtLeast(2)
+            var idleIters = 0
+            val deadlineMs = SystemClock.elapsedRealtime() + AUDIO_TRANSCODE_TIMEOUT_MS
 
-            fun drainAacEncoder() {
-                while (true) {
-                    val outIdx = encoder.dequeueOutputBuffer(encInfo, 0L)
+            fun ensureEncoderConfigured(): MediaCodec {
+                encoder?.let { return it }
+                val sr = sampleRate.coerceIn(8_000, 96_000)
+                val ch = channelCount.coerceIn(1, 2)
+                val aacFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sr, ch).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 128 * 1024)
+                }
+                return MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                    configure(aacFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    start()
+                }.also { encoder = it }
+            }
+
+            fun drainAacEncoder(): Boolean {
+                val enc = encoder ?: return false
+                var progressed = false
+                while (SystemClock.elapsedRealtime() < deadlineMs) {
+                    val outIdx = enc.dequeueOutputBuffer(encInfo, 0L)
                     when {
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            encoderOutputFormat = encoder.outputFormat
+                            encoderOutputFormat = enc.outputFormat
+                            progressed = true
                         }
                         outIdx >= 0 -> {
-                            val outBuf = encoder.getOutputBuffer(outIdx)
+                            progressed = true
+                            val outBuf = enc.getOutputBuffer(outIdx)
                             if (outBuf != null) {
                                 if ((encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
                                     encInfo.size = 0
@@ -689,10 +1128,14 @@ object LyricVideoExporter {
                                     outBuf.limit(encInfo.offset + encInfo.size)
                                     val bytes = ByteArray(encInfo.size)
                                     outBuf.get(bytes)
-                                    packets.add(EncodedAudioPacket(bytes, encInfo.presentationTimeUs.coerceAtLeast(0L), 0))
+                                    val rawPts = encInfo.presentationTimeUs.coerceAtLeast(0L)
+                                    val ptsUs = if (packets.isNotEmpty()) {
+                                        maxOf(packets.last().ptsUs + 1L, rawPts)
+                                    } else rawPts
+                                    packets.add(EncodedAudioPacket(bytes, ptsUs, 0))
                                 }
                             }
-                            encoder.releaseOutputBuffer(outIdx, false)
+                            enc.releaseOutputBuffer(outIdx, false)
                             if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 encoderDone = true
                                 break
@@ -700,81 +1143,135 @@ object LyricVideoExporter {
                         }
                     }
                 }
+                return progressed
             }
 
-            fun feedPcmToEncoder(pcmBytes: ByteArray) {
+            suspend fun feedPcmToEncoder(pcmBytes: ByteArray): Boolean {
+                val enc = ensureEncoderConfigured()
+                val bytesPerFrame = (channelCount * 2).coerceAtLeast(2)
                 var offset = 0
-                while (offset < pcmBytes.size) {
-                    val inIdx = encoder.dequeueInputBuffer(10_000L)
+                var feedIdle = 0
+                while (offset < pcmBytes.size &&
+                    SystemClock.elapsedRealtime() < deadlineMs &&
+                    feedIdle < AUDIO_TRANSCODE_MAX_IDLE_ITERS
+                ) {
+                    currentCoroutineContext().ensureActive()
+                    val inIdx = enc.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
-                        val inBuf = encoder.getInputBuffer(inIdx) ?: break
+                        feedIdle = 0
+                        val inBuf = enc.getInputBuffer(inIdx) ?: break
                         inBuf.clear()
                         val chunk = minOf(inBuf.remaining(), pcmBytes.size - offset)
+                        if (chunk <= 0) break
                         inBuf.put(pcmBytes, offset, chunk)
                         val ptsUs = (totalPcmFramesFed * 1_000_000L) / sampleRate
-                        encoder.queueInputBuffer(inIdx, 0, chunk, ptsUs, 0)
+                        enc.queueInputBuffer(inIdx, 0, chunk, ptsUs, 0)
                         totalPcmFramesFed += (chunk / bytesPerFrame).toLong()
                         offset += chunk
+                    } else {
+                        feedIdle++
                     }
-                    drainAacEncoder()
+                    if (drainAacEncoder()) feedIdle = 0
                 }
+                return offset > 0
             }
 
-            while (!encoderDone) {
+            while (!encoderDone &&
+                SystemClock.elapsedRealtime() < deadlineMs &&
+                idleIters < AUDIO_TRANSCODE_MAX_IDLE_ITERS
+            ) {
+                currentCoroutineContext().ensureActive()
+                var cycleProgressed = false
+
                 // 1. Alimentar el decodificador desde MediaExtractor
                 if (!extractorDone) {
-                    val inIdx = decoder.dequeueInputBuffer(5_000L)
+                    val inIdx = dec.dequeueInputBuffer(5_000L)
                     if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)
+                        val inBuf = dec.getInputBuffer(inIdx)
                         if (inBuf != null) {
                             inBuf.clear()
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            val sampleTime = extractor.sampleTime
-                            if (sampleSize < 0 || sampleTime > clipEndUs + 250_000L) {
-                                decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            if (needDecoderEos) {
+                                dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 extractorDone = true
                             } else {
-                                decoder.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, 0)
-                                extractor.advance()
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                val sampleTime = extractor.sampleTime
+                                if (sampleSize < 0 || sampleTime > clipEndUs + 250_000L) {
+                                    dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    extractorDone = true
+                                } else {
+                                    dec.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, 0)
+                                    if (!extractor.advance()) {
+                                        needDecoderEos = true
+                                    }
+                                }
                             }
+                            cycleProgressed = true
                         }
                     }
                 }
 
                 // 2. Recoger PCM decodificado dentro de [clipStartUs, clipEndUs] y pasarlo al codificador AAC
                 if (!decoderDone) {
-                    val outIdx = decoder.dequeueOutputBuffer(decInfo, 5_000L)
-                    if (outIdx >= 0) {
-                        val outBuf = decoder.getOutputBuffer(outIdx)
-                        if (outBuf != null && decInfo.size > 0) {
-                            val pts = decInfo.presentationTimeUs
-                            if (pts >= clipStartUs && pts <= clipEndUs) {
-                                outBuf.position(decInfo.offset)
-                                outBuf.limit(decInfo.offset + decInfo.size)
-                                val pcm = ByteArray(decInfo.size)
-                                outBuf.get(pcm)
-                                feedPcmToEncoder(pcm)
+                    val outIdx = dec.dequeueOutputBuffer(decInfo, 5_000L)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val outFmt = dec.outputFormat
+                            if (encoder == null) {
+                                if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
+                                }
+                                if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+                                }
                             }
+                            cycleProgressed = true
                         }
-                        decoder.releaseOutputBuffer(outIdx, false)
-                        if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            decoderDone = true
+                        outIdx >= 0 -> {
+                            val outBuf = dec.getOutputBuffer(outIdx)
+                            if (outBuf != null && decInfo.size > 0) {
+                                val pts = decInfo.presentationTimeUs
+                                if (pts >= clipStartUs && pts <= clipEndUs) {
+                                    outBuf.position(decInfo.offset)
+                                    outBuf.limit(decInfo.offset + decInfo.size)
+                                    val pcm = ByteArray(decInfo.size)
+                                    outBuf.get(pcm)
+                                    feedPcmToEncoder(pcm)
+                                }
+                            }
+                            dec.releaseOutputBuffer(outIdx, false)
+                            if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                decoderDone = true
+                            }
+                            cycleProgressed = true
                         }
                     }
+                } else if (totalPcmFramesFed == 0L || encoder == null) {
+                    // Ningún cuadro PCM cayó en el tramo [clipStartUs, clipEndUs]: salir limpio sin enviar EOS vacío
+                    break
                 } else if (!encoderInputEosSent) {
-                    val inIdx = encoder.dequeueInputBuffer(10_000L)
-                    if (inIdx >= 0) {
-                        val ptsUs = (totalPcmFramesFed * 1_000_000L) / sampleRate
-                        encoder.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        encoderInputEosSent = true
+                    val enc = encoder
+                    if (enc != null) {
+                        val inIdx = enc.dequeueInputBuffer(10_000L)
+                        if (inIdx >= 0) {
+                            val ptsUs = (totalPcmFramesFed * 1_000_000L) / sampleRate
+                            enc.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            encoderInputEosSent = true
+                            cycleProgressed = true
+                        }
                     }
                 }
 
-                drainAacEncoder()
+                if (drainAacEncoder()) {
+                    cycleProgressed = true
+                }
+                idleIters = if (cycleProgressed) 0 else idleIters + 1
             }
 
             val finalFmt = encoderOutputFormat
             if (finalFmt != null && packets.isNotEmpty()) PreparedAudioTrack(finalFmt, packets) else null
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (err: Exception) {
             Log.w(TAG, "Error transcodificando audio a AAC: ${err.message}")
             null

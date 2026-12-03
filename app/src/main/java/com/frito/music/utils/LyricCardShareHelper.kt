@@ -27,6 +27,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
 
 /**
  * Genera tarjetas de letra en alta resolución (1080×1350) con estética Apple Music:
@@ -37,6 +38,14 @@ import java.io.FileOutputStream
 object LyricCardShareHelper {
 
     const val MAX_LINES = 7
+
+    private val coverHttpClient by lazy {
+        PlaybackHttpClient.client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
 
     suspend fun generateCardFile(
         context: Context,
@@ -363,7 +372,7 @@ object LyricCardShareHelper {
             when {
                 uriStr.startsWith("http://") || uriStr.startsWith("https://") -> {
                     val req = Request.Builder().url(uriStr).build()
-                    PlaybackHttpClient.client.newCall(req).execute().use { resp ->
+                    coverHttpClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val bytes = resp.body.bytes()
                             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)

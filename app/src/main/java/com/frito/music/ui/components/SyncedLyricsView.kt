@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.rounded.Close
@@ -73,6 +75,8 @@ import com.frito.music.data.models.LyricLine
 import com.frito.music.data.models.LyricsUiState
 import com.frito.music.ui.theme.rememberAppHaptics
 import com.frito.music.utils.LyricsTranslator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -111,11 +115,22 @@ fun SyncedLyricsView(
     var isExporting by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
     var exportStatusLabel by remember { mutableStateOf("") }
+    var exportJob by remember { mutableStateOf<Job?>(null) }
     val effectivePositionMs = (positionMs + syncOffsetMs).coerceAtLeast(0L)
 
-    // Botón atrás sale del modo selección antes de cerrar la vista de letra
-    BackHandler(enabled = isShareSelectionMode) {
-        if (!isExporting) {
+    fun cancelExport() {
+        exportJob?.cancel()
+        exportJob = null
+        isExporting = false
+        exportProgress = 0f
+        exportStatusLabel = ""
+    }
+
+    // Botón atrás cancela exportación activa o sale del modo selección antes de cerrar la vista de letra
+    BackHandler(enabled = isShareSelectionMode || isExporting) {
+        if (isExporting) {
+            cancelExport()
+        } else {
             isShareSelectionMode = false
             showExportSheet = false
             selectedLineIndices.clear()
@@ -212,77 +227,82 @@ fun SyncedLyricsView(
         exportProgress = 0.05f
         exportStatusLabel = if (asVideo) "Generando video con audio..." else "Generando imagen..."
 
-        shareScope.launch {
-            if (!asVideo) {
-                val imgFile = com.frito.music.utils.LyricCardShareHelper.generateCardFile(
-                    context = context,
-                    title = title,
-                    artist = artist,
-                    albumArtUri = albumArtUri,
-                    selectedLines = orderedLines,
-                    accentColorInt = accentColor.toArgb(),
-                    translatedLines = effectiveTranslations
-                )
-                val ok = if (imgFile != null) {
-                    if (saveToGallery) {
-                        com.frito.music.utils.LyricCardShareHelper.saveImageToGallery(context, imgFile, title)
-                    } else {
-                        com.frito.music.utils.LyricCardShareHelper.shareImageFile(context, imgFile, title, artist)
-                    }
-                } else false
+        exportJob = shareScope.launch {
+            try {
+                if (!asVideo) {
+                    val imgFile = com.frito.music.utils.LyricCardShareHelper.generateCardFile(
+                        context = context,
+                        title = title,
+                        artist = artist,
+                        albumArtUri = albumArtUri,
+                        selectedLines = orderedLines,
+                        accentColorInt = accentColor.toArgb(),
+                        translatedLines = effectiveTranslations
+                    )
+                    val ok = if (imgFile != null) {
+                        if (saveToGallery) {
+                            com.frito.music.utils.LyricCardShareHelper.saveImageToGallery(context, imgFile, title)
+                        } else {
+                            com.frito.music.utils.LyricCardShareHelper.shareImageFile(context, imgFile, title, artist)
+                        }
+                    } else false
 
+                    showExportSheet = false
+                    isShareSelectionMode = false
+                    selectedLineIndices.clear()
+
+                    val msg = when {
+                        !ok -> "No se pudo generar la imagen de letra"
+                        saveToGallery -> "Imagen guardada en Galería (Pictures/FritoMusic)"
+                        else -> null
+                    }
+                    if (msg != null) {
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                } else {
+                    val segments = buildTimedSegments(orderedIndices, effectiveTranslations)
+                    val mp4File = com.frito.music.utils.LyricVideoExporter.exportLyricVideo(
+                        context = context,
+                        title = title,
+                        artist = artist,
+                        albumArtUri = albumArtUri,
+                        audioPath = audioPath,
+                        videoId = videoId,
+                        segments = segments,
+                        accentColorInt = accentColor.toArgb(),
+                        onProgress = { pct ->
+                            exportProgress = pct
+                            exportStatusLabel = "Generando video con audio... ${(pct * 100).toInt()}%"
+                        }
+                    )
+                    val ok = if (mp4File != null) {
+                        if (saveToGallery) {
+                            com.frito.music.utils.LyricVideoExporter.saveVideoToGallery(context, mp4File, title)
+                        } else {
+                            com.frito.music.utils.LyricVideoExporter.shareVideoFile(context, mp4File, title, artist)
+                        }
+                    } else false
+
+                    showExportSheet = false
+                    isShareSelectionMode = false
+                    selectedLineIndices.clear()
+
+                    val msg = when {
+                        !ok -> "No se pudo generar el video de letra"
+                        saveToGallery -> "Video guardado en Galería (Movies/FritoMusic)"
+                        else -> null
+                    }
+                    if (msg != null) {
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
                 isExporting = false
                 exportProgress = 0f
-                showExportSheet = false
-                isShareSelectionMode = false
-                selectedLineIndices.clear()
-
-                val msg = when {
-                    !ok -> "No se pudo generar la imagen de letra"
-                    saveToGallery -> "Imagen guardada en Galería (Pictures/FritoMusic)"
-                    else -> null
-                }
-                if (msg != null) {
-                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
-                }
-            } else {
-                val segments = buildTimedSegments(orderedIndices, effectiveTranslations)
-                val mp4File = com.frito.music.utils.LyricVideoExporter.exportLyricVideo(
-                    context = context,
-                    title = title,
-                    artist = artist,
-                    albumArtUri = albumArtUri,
-                    audioPath = audioPath,
-                    videoId = videoId,
-                    segments = segments,
-                    accentColorInt = accentColor.toArgb(),
-                    onProgress = { pct ->
-                        exportProgress = pct
-                        exportStatusLabel = "Generando video con audio... ${(pct * 100).toInt()}%"
-                    }
-                )
-                val ok = if (mp4File != null) {
-                    if (saveToGallery) {
-                        com.frito.music.utils.LyricVideoExporter.saveVideoToGallery(context, mp4File, title)
-                    } else {
-                        com.frito.music.utils.LyricVideoExporter.shareVideoFile(context, mp4File, title, artist)
-                    }
-                } else false
-
-                isExporting = false
-                exportProgress = 0f
-                showExportSheet = false
-                isShareSelectionMode = false
-                selectedLineIndices.clear()
-
-                val msg = when {
-                    !ok -> "No se pudo generar el video de letra"
-                    saveToGallery -> "Video guardado en Galería (Movies/FritoMusic)"
-                    else -> null
-                }
-                if (msg != null) {
-                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
-                }
+                exportStatusLabel = ""
+                exportJob = null
             }
         }
     }
@@ -457,7 +477,10 @@ fun SyncedLyricsView(
 
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { if (!isExporting) showExportSheet = false },
+            onDismissRequest = {
+                if (isExporting) cancelExport()
+                showExportSheet = false
+            },
             sheetState = sheetState,
             containerColor = Color(0xFF15151B),
             shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
@@ -467,8 +490,15 @@ fun SyncedLyricsView(
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
                 // 1. Selector de formato: Imagen vs Video con Audio
                 Row(
                     modifier = Modifier
@@ -668,16 +698,37 @@ fun SyncedLyricsView(
                         )
                     }
                 }
+                }
 
                 // 4. Barra de progreso durante la exportación de video/imagen
                 if (isExporting) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = exportStatusLabel,
-                            color = Color.White.copy(alpha = 0.88f),
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = exportStatusLabel,
+                                color = Color.White.copy(alpha = 0.88f),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "Cancelar",
+                                color = Color(0xFFFF7A7A),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        haptics.light()
+                                        cancelExport()
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                         LinearProgressIndicator(
                             progress = { exportProgress.coerceIn(0f, 1f) },
                             color = accentColor,
