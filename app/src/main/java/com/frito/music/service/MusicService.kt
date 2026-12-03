@@ -129,6 +129,7 @@ class MusicService : MediaSessionService() {
             val resolvedUrl = runBlocking(Dispatchers.IO) {
                 YouTubeRepository.getStreamUrl(videoId).getOrNull()
                     ?: OnlineQualityResolver.resolveAlternativesOnly(this@MusicService, title, artist)?.streamUrl
+                    ?: YouTubeRepository.resolveAlternateYouTubeStream(videoId, title, artist).getOrNull()
             } ?: throw IOException("No se pudo resolver stream perezoso para $videoId")
             dataSpec.buildUpon()
                 .setUri(Uri.parse(resolvedUrl))
@@ -932,6 +933,7 @@ class MusicService : MediaSessionService() {
 
         val title = currentItem.mediaMetadata.title?.toString().orEmpty()
         val artist = currentItem.mediaMetadata.artist?.toString().orEmpty()
+        val expectedDurationMs = extras?.getLong("durationMs") ?: 0L
         serviceRecoveryJob?.cancel()
         serviceRecoveryJob = serviceScope.launch {
             val freshUrl = withContext(Dispatchers.IO) {
@@ -942,6 +944,7 @@ class MusicService : MediaSessionService() {
                         OnlineQualityResolver.resolveAlternativesOnly(this@MusicService, title, artist)
                             ?.streamUrl
                             ?.takeIf { YouTubeRepository.isStreamUrlPlayable(it) }
+                            ?: YouTubeRepository.resolveAlternateYouTubeStream(videoId, title, artist, expectedDurationMs).getOrNull()
                             ?: YouTubeRepository.getStreamUrlNewPipeFirst(videoId).getOrNull()
                             ?: YouTubeRepository.getStreamUrl(videoId).getOrNull()
                     } else {
@@ -950,6 +953,7 @@ class MusicService : MediaSessionService() {
                             ?: OnlineQualityResolver.resolveAlternativesOnly(this@MusicService, title, artist)
                                 ?.streamUrl
                                 ?.takeIf { YouTubeRepository.isStreamUrlPlayable(it) }
+                            ?: YouTubeRepository.resolveAlternateYouTubeStream(videoId, title, artist, expectedDurationMs).getOrNull()
                     }
                 }
             }

@@ -1008,7 +1008,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         title: String,
         artist: String,
         preferNewPipe: Boolean = false,
-        skipYouTube: Boolean = false
+        skipYouTube: Boolean = false,
+        expectedDurationMs: Long = 0L
     ): String? {
         val youtubeBlocked = skipYouTube || videoId in alternativeOnlyVideoIds
         android.util.Log.i(
@@ -1051,14 +1052,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
 
+        suspend fun tryYouTubeMirror(): String? {
+            if (title.isBlank()) return null
+            android.util.Log.i("FritoFallback", "  buscando espejo YouTube para $videoId ('$title' - '$artist')")
+            return runCatching {
+                YouTubeRepository.resolveAlternateYouTubeStream(
+                    originalVideoId = videoId,
+                    title = title,
+                    artist = artist,
+                    expectedDurationMs = expectedDurationMs
+                ).getOrNull()
+            }.getOrNull()
+        }
+
         if (!youtubeBlocked) {
             tryYouTube(preferNewPipe)?.let { return it }
             tryYouTube(!preferNewPipe)?.let { return it }
             tryAlternatives()?.let { return it }
+            tryYouTubeMirror()?.let { return it }
             return null
         }
 
         tryAlternatives()?.let { return it }
+        tryYouTubeMirror()?.let { return it }
         tryYouTube(true)?.let { return it }
         tryYouTube(false)?.let { return it }
         return null
@@ -1216,16 +1232,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
         val generation = queueGeneration
         val audio = audioFilesMap[currentItem.mediaId]
+        val expectedDurationMs = audio?.durationMs
+            ?: currentItem.mediaMetadata.extras?.getLong("durationMs")
+            ?: 0L
         recoveryJob?.cancel()
         recoveryJob = viewModelScope.launch(Dispatchers.IO) {
             PlayerCacheHolder.removeForVideoSync(videoId)
             val url = if (useAlternatives) {
                 resolveStreamWithFallback(
                     videoId = videoId,
-                    title = audio?.title ?: "",
-                    artist = audio?.artist ?: "",
+                    title = audio?.title ?: currentItem.mediaMetadata.title?.toString() ?: "",
+                    artist = audio?.artist ?: currentItem.mediaMetadata.artist?.toString() ?: "",
                     preferNewPipe = false,
-                    skipYouTube = true
+                    skipYouTube = true,
+                    expectedDurationMs = expectedDurationMs
                 )
             } else {
                 resolveStreamInParallel(
@@ -1235,10 +1255,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     preferAlternatives = httpCode == 403 || httpCode == 416
                 ) ?: resolveStreamWithFallback(
                     videoId = videoId,
-                    title = audio?.title ?: "",
-                    artist = audio?.artist ?: "",
+                    title = audio?.title ?: currentItem.mediaMetadata.title?.toString() ?: "",
+                    artist = audio?.artist ?: currentItem.mediaMetadata.artist?.toString() ?: "",
                     preferNewPipe = false,
-                    skipYouTube = false
+                    skipYouTube = false,
+                    expectedDurationMs = expectedDurationMs
                 )
             }
             withContext(Dispatchers.Main) {

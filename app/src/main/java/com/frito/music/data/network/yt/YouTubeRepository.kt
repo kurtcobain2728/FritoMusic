@@ -41,6 +41,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
+import java.text.Normalizer
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 object YouTubeRepository {
@@ -50,6 +52,7 @@ object YouTubeRepository {
 
     private data class CachedUrl(val url: String, val expiresAtMs: Long)
     private val streamUrlCache = ConcurrentHashMap<String, CachedUrl>()
+    private val mirroredVideoIds = ConcurrentHashMap<String, String>()
     private const val STREAM_URL_TTL_MS = 4 * 60 * 60 * 1000L
     private const val STS_TTL_MS = 6 * 60 * 60 * 1000L
     private const val MAX_CACHE_ENTRIES = 250
@@ -139,13 +142,32 @@ object YouTubeRepository {
         streamUrlCache.remove(key)
         streamUrlCache.remove(videoId)
         lastResolvedUrls.remove(videoId)
+        mirroredVideoIds.remove(videoId)?.let { mirrorId ->
+            if (mirrorId != videoId) {
+                streamUrlCache.remove("${mirrorId}_${getStreamQualityKey()}")
+                streamUrlCache.remove(mirrorId)
+                lastResolvedUrls.remove(mirrorId)
+            }
+        }
     }
 
     fun clearStreamUrlCache() {
         streamUrlCache.clear()
         videoStreamUrlCache.clear()
         lastResolvedUrls.clear()
+        mirroredVideoIds.clear()
         android.util.Log.i("YouTubeRepository", "Caché de URLs de streaming limpiada por cambio de calidad")
+    }
+
+    internal fun buildPlaybackProbeRange(url: String): String {
+        val parsed = url.toHttpUrlOrNull() ?: return "bytes=0-0"
+        val isYouTubeHost = StreamClientUtils.isYouTubeMediaHost(parsed.host)
+        val clen = parsed.queryParameter("clen")?.toLongOrNull()?.takeIf { it > 0L }
+        return if (isYouTubeHost && clen != null && clen > 1_100_000L) {
+            "bytes=${clen - 1}-${clen - 1}"
+        } else {
+            "bytes=0-0"
+        }
     }
 
     /**
@@ -156,17 +178,18 @@ object YouTubeRepository {
         val host = url.toHttpUrlOrNull()?.host.orEmpty()
         val isYouTubeHost = StreamClientUtils.isYouTubeMediaHost(host)
         val profile = StreamClientUtils.resolveRequestProfile(url)
+        val probeRange = buildPlaybackProbeRange(url)
         try {
             val request = Request.Builder()
                 .url(url)
                 .get()
-                .header("Range", "bytes=0-0")
+                .header("Range", probeRange)
                 .build()
             PlaybackHttpClient.probeClient.newCall(request).execute().use { response ->
                 val code = response.code
                 android.util.Log.d(
                     "YouTubeRepository",
-                    "  validación rápida host=$host client=${if (isYouTubeHost) profile.requestedClientName else "n/a"} range=bytes=0-0 -> HTTP $code"
+                    "  validación rápida host=$host client=${if (isYouTubeHost) profile.requestedClientName else "n/a"} range=$probeRange -> HTTP $code"
                 )
                 code in 200..299
             }
@@ -190,22 +213,19 @@ object YouTubeRepository {
     private fun getClientsForCodec(preferredCodec: com.frito.music.data.preferences.AudioCodecPreference): List<YouTubeClient> {
         return when (preferredCodec) {
             com.frito.music.data.preferences.AudioCodecPreference.OPUS -> listOf(
-                ANDROID_TESTSUITE, ANDROID_MUSIC, MOBILE, ANDROID_VR_NO_AUTH,
-                ANDROID_VR_1_61_48, ANDROID_VR_1_43_32, ANDROID_CREATOR, ANDROID_UNPLUGGED,
-                WEB, WEB_REMIX, TVHTML5,
-                IOS, IOS_MUSIC, IPADOS, VISIONOS
+                MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
+                ANDROID_VR_1_43_32, WEB_REMIX, WEB, ANDROID_CREATOR, TVHTML5,
+                ANDROID_UNPLUGGED, IOS_MUSIC, IOS, IPADOS, ANDROID_TESTSUITE, VISIONOS
             )
             com.frito.music.data.preferences.AudioCodecPreference.AAC -> listOf(
-                IOS, IOS_MUSIC, IPADOS, VISIONOS,
-                ANDROID_TESTSUITE, MOBILE, ANDROID_MUSIC, ANDROID_VR_NO_AUTH,
-                ANDROID_VR_1_61_48, ANDROID_VR_1_43_32, ANDROID_CREATOR, ANDROID_UNPLUGGED,
-                WEB, WEB_REMIX, TVHTML5
+                MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
+                WEB_REMIX, WEB, ANDROID_CREATOR, TVHTML5, IOS_MUSIC, IOS, IPADOS,
+                ANDROID_VR_1_43_32, ANDROID_UNPLUGGED, ANDROID_TESTSUITE, VISIONOS
             )
             com.frito.music.data.preferences.AudioCodecPreference.AUTO -> listOf(
-                ANDROID_TESTSUITE, IOS, IOS_MUSIC, MOBILE, ANDROID_MUSIC,
-                IPADOS, VISIONOS, ANDROID_VR_NO_AUTH, ANDROID_VR_1_61_48,
-                ANDROID_VR_1_43_32, ANDROID_CREATOR, ANDROID_UNPLUGGED,
-                WEB, WEB_REMIX, TVHTML5
+                MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
+                ANDROID_VR_1_43_32, WEB_REMIX, WEB, ANDROID_CREATOR, TVHTML5,
+                ANDROID_UNPLUGGED, IOS_MUSIC, IOS, IPADOS, ANDROID_TESTSUITE, VISIONOS
             )
         }
     }
@@ -233,17 +253,23 @@ object YouTubeRepository {
         streamPrefs = context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
         val saved = streamPrefs?.getString(KEY_LAST_CLIENT, null)
         if (!saved.isNullOrBlank() && lastSuccessfulClientKey == null) {
-            lastSuccessfulClientKey =
-                StreamClientUtils.normalizeClientKey(saved).takeIf { it.isNotEmpty() }
+            val normalized = StreamClientUtils.normalizeClientKey(saved)
+            if (normalized.isNotEmpty() &&
+                !normalized.startsWith("ANDROID_TESTSUITE") &&
+                !normalized.startsWith("IOS@") &&
+                !normalized.startsWith("VISIONOS")
+            ) {
+                lastSuccessfulClientKey = normalized
+            }
         }
     }
 
     /**
-     * Marca un cliente como fallido (403) para ese video durante 10 minutos.
+     * Marca un cliente como fallido (403/416) para ese video durante 10 minutos.
      * Se llama desde el manejador de errores del reproductor.
      */
     fun markStreamClientFailed(videoId: String, clientKey: String?, httpStatusCode: Int?) {
-        if (httpStatusCode != 403) return
+        if (httpStatusCode != 403 && httpStatusCode != 416) return
         val normalized = StreamClientUtils.normalizeClientKey(clientKey)
         if (normalized.isEmpty()) return
         putBounded(
@@ -748,6 +774,18 @@ object YouTubeRepository {
 
     suspend fun getStreamUrl(videoId: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            val mirrorId = mirroredVideoIds[videoId]
+            if (!mirrorId.isNullOrBlank() && mirrorId != videoId) {
+                getCachedStreamUrl(mirrorId)?.let { return@runCatching it }
+                val mirrorResolved = resolveRemote(mirrorId)
+                if (mirrorResolved != null) {
+                    val mirrorKey = "${mirrorId}_${getStreamQualityKey()}"
+                    putBounded(streamUrlCache, mirrorKey, CachedUrl(mirrorResolved.url, mirrorResolved.expiresAtMs))
+                    return@runCatching mirrorResolved.url
+                }
+                mirroredVideoIds.remove(videoId, mirrorId)
+            }
+
             getCachedStreamUrl(videoId)?.let { return@runCatching it }
 
             var resolved = resolveRemote(videoId)
@@ -769,15 +807,203 @@ object YouTubeRepository {
             }
 
             // Fallback final NewPipe directo
-            val newPipeUrl = NewPipeExtractor.newPipePlayer(videoId).firstOrNull()?.second
-            if (!newPipeUrl.isNullOrEmpty() && isStreamUrlPlayable(newPipeUrl)) {
-                val cacheKey = "${videoId}_${getStreamQualityKey()}"
-                putBounded(lastResolvedUrls, videoId, newPipeUrl)
-                putBounded(streamUrlCache, cacheKey, CachedUrl(newPipeUrl, System.currentTimeMillis() + STREAM_URL_TTL_MS))
-                return@runCatching newPipeUrl
-            }
+            resolvePlayableNewPipeUrl(videoId)?.let { return@runCatching it }
 
             throw Exception("No se pudo resolver el stream con ningún cliente")
+        }
+    }
+
+    private suspend fun resolvePlayableNewPipeUrl(videoId: String): String? {
+        for ((_, candidateUrl) in NewPipeExtractor.newPipePlayer(videoId).take(6)) {
+            if (candidateUrl.isNotBlank() && isStreamUrlPlayable(candidateUrl)) {
+                val cacheKey = "${videoId}_${getStreamQualityKey()}"
+                putBounded(lastResolvedUrls, videoId, candidateUrl)
+                putBounded(streamUrlCache, cacheKey, CachedUrl(candidateUrl, System.currentTimeMillis() + STREAM_URL_TTL_MS))
+                return candidateUrl
+            }
+        }
+        return null
+    }
+
+    private val MIRROR_DIACRITICS_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
+    private val MIRROR_NON_ALNUM_REGEX = Regex("""[^\p{L}\p{Nd}\s]""")
+    private val MIRROR_WHITESPACE_REGEX = Regex("""\s+""")
+    private val MIRROR_BRACKETS_REGEX = Regex("""\(.*?\)|\[.*?\]""")
+    private val MIRROR_REJECT_TERMS = listOf(
+        "karaoke", "instrumental", "slowed", "nightcore", "sped up", "8d",
+        "tutorial", "reaction", "tribute", "piano cover", "guitar cover", "bass cover", "drum cover"
+    )
+    private val MIRROR_SECONDARY_PENALTY_TERMS = listOf(
+        "live", "concert", "en vivo", "acoustic", "acustico", "acústico", "remix", "cover"
+    )
+    private val MIRROR_ARTIST_STOP_WORDS = setOf(
+        "the", "and", "los", "las", "del", "con", "feat", "for", "featuring"
+    )
+
+    private fun normalizeMirrorText(text: String): String {
+        val folded = Normalizer.normalize(text, Normalizer.Form.NFD)
+            .replace(MIRROR_DIACRITICS_REGEX, "")
+        return folded.lowercase(Locale.US)
+            .replace(MIRROR_BRACKETS_REGEX, " ")
+            .replace(MIRROR_NON_ALNUM_REGEX, " ")
+            .replace(MIRROR_WHITESPACE_REGEX, " ")
+            .trim()
+    }
+
+    internal fun rankMirrorCandidates(
+        originalVideoId: String,
+        title: String,
+        artist: String,
+        expectedDurationMs: Long,
+        candidates: List<StreamableTrack>
+    ): List<StreamableTrack> {
+        val targetTitleNorm = normalizeMirrorText(title)
+        val targetArtistNorm = normalizeMirrorText(artist)
+        if (targetTitleNorm.isBlank()) return emptyList()
+
+        val targetRawLower = title.lowercase(Locale.US)
+        val artistTokens = targetArtistNorm.split(" ")
+            .filter { it.length > 2 && it !in MIRROR_ARTIST_STOP_WORDS }
+
+        val minDurationMs = if (expectedDurationMs >= 45_000L) {
+            maxOf(45_000L, expectedDurationMs * 65L / 100L)
+        } else 0L
+        val maxDurationMs = if (expectedDurationMs >= 45_000L) {
+            maxOf(expectedDurationMs * 145L / 100L, expectedDurationMs + 90_000L)
+        } else Long.MAX_VALUE
+
+        return candidates
+            .asSequence()
+            .filter { it.videoId.isNotBlank() && it.videoId != originalVideoId }
+            .distinctBy { it.videoId }
+            .mapNotNull { cand ->
+                val rawCandLower = "${cand.title} ${cand.artist}".lowercase(Locale.US)
+                if (MIRROR_REJECT_TERMS.any { term -> rawCandLower.contains(term) && !targetRawLower.contains(term) }) {
+                    return@mapNotNull null
+                }
+
+                if (expectedDurationMs >= 45_000L && cand.durationMs > 0L) {
+                    if (cand.durationMs < minDurationMs || cand.durationMs > maxDurationMs) {
+                        return@mapNotNull null
+                    }
+                }
+
+                val strictMatch = com.frito.music.downloader.OnlineQualityResolver.isStrictCandidateMatch(
+                    cand.title,
+                    cand.artist,
+                    title,
+                    artist
+                )
+
+                val candTitleNorm = normalizeMirrorText(cand.title)
+                val candArtistNorm = normalizeMirrorText(cand.artist)
+                val videoTitleArtistMatch = if (strictMatch) {
+                    false
+                } else {
+                    val titleMatches = targetTitleNorm.length >= 4 && candTitleNorm.contains(targetTitleNorm)
+                    val artistMatches = when {
+                        targetArtistNorm.isBlank() -> true
+                        artistTokens.isNotEmpty() -> artistTokens.any { token ->
+                            candArtistNorm.contains(token) || candTitleNorm.contains(token)
+                        }
+                        else -> candArtistNorm.contains(targetArtistNorm) || candTitleNorm.contains(targetArtistNorm)
+                    }
+                    titleMatches && artistMatches
+                }
+
+                if (!strictMatch && !videoTitleArtistMatch) {
+                    return@mapNotNull null
+                }
+
+                var score = if (strictMatch) 40 else 20
+                var hasSecondaryFlag = false
+                for (term in MIRROR_SECONDARY_PENALTY_TERMS) {
+                    if (rawCandLower.contains(term) && !targetRawLower.contains(term)) {
+                        score -= 25
+                        hasSecondaryFlag = true
+                    }
+                }
+                if (!hasSecondaryFlag) {
+                    score += 20
+                    if (rawCandLower.contains("official") ||
+                        rawCandLower.contains("remaster") ||
+                        cand.artist.endsWith("- Topic", ignoreCase = true)
+                    ) {
+                        score += 10
+                    }
+                }
+                if (expectedDurationMs > 0L && cand.durationMs > 0L) {
+                    val diffSec = kotlin.math.abs(cand.durationMs - expectedDurationMs) / 1000L
+                    score += (15 - (diffSec / 5L).toInt()).coerceAtLeast(0)
+                }
+
+                cand to score
+            }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .toList()
+    }
+
+    /**
+     * Rescate por `videoId` espejo en YouTube cuando el `videoId` original falla (403/UNPLAYABLE):
+     * busca copias oficiales, remasters o videos equivalentes por título/artista/duración y
+     * reproduce la primera fuente válida encontrada.
+     */
+    suspend fun resolveAlternateYouTubeStream(
+        originalVideoId: String,
+        title: String,
+        artist: String,
+        expectedDurationMs: Long = 0L
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (title.isBlank()) {
+                throw IllegalArgumentException("Título vacío para rescate espejo")
+            }
+
+            val query = "$title $artist".trim()
+            val triedIds = HashSet<String>().apply { add(originalVideoId) }
+
+            suspend fun tryMirrorList(candidates: List<StreamableTrack>): String? {
+                for (candidate in candidates.take(3)) {
+                    if (!triedIds.add(candidate.videoId)) continue
+                    val url = getStreamUrl(candidate.videoId).getOrNull()
+                        ?: getStreamUrlNewPipeFirst(candidate.videoId).getOrNull()
+                    if (!url.isNullOrBlank()) {
+                        lastResolvedFormatDetails[candidate.videoId]?.let { details ->
+                            putBounded(lastResolvedFormatDetails, originalVideoId, details.copy(videoId = originalVideoId))
+                        }
+                        val cacheKey = "${originalVideoId}_${getStreamQualityKey()}"
+                        putBounded(lastResolvedUrls, originalVideoId, url)
+                        putBounded(streamUrlCache, cacheKey, CachedUrl(url, System.currentTimeMillis() + STREAM_URL_TTL_MS))
+                        putBounded(mirroredVideoIds, originalVideoId, candidate.videoId)
+                        android.util.Log.i(
+                            "YouTubeRepository",
+                            "Rescate espejo YouTube OK: $originalVideoId -> ${candidate.videoId} (${candidate.title})"
+                        )
+                        return url
+                    }
+                }
+                return null
+            }
+
+            val songCandidates = search(query).getOrDefault(emptyList())
+            val rankedSongs = rankMirrorCandidates(originalVideoId, title, artist, expectedDurationMs, songCandidates)
+            tryMirrorList(rankedSongs)?.let { return@runCatching it }
+
+            val videoTracks = searchMusicVideos(query).getOrDefault(emptyList()).map { song ->
+                StreamableTrack(
+                    videoId = song.id,
+                    title = song.title,
+                    artist = song.artists.joinToString(", ") { it.name },
+                    album = song.album?.name,
+                    durationMs = song.duration?.times(1000L) ?: 0L,
+                    thumbnailUrl = song.thumbnail
+                )
+            }
+            val rankedVideos = rankMirrorCandidates(originalVideoId, title, artist, expectedDurationMs, videoTracks)
+            tryMirrorList(rankedVideos)?.let { return@runCatching it }
+
+            throw Exception("Sin stream espejo disponible para $originalVideoId ($title)")
         }
     }
 
@@ -789,14 +1015,7 @@ object YouTubeRepository {
         runCatching {
             invalidateStreamUrl(videoId)
 
-            val newPipeUrls = NewPipeExtractor.newPipePlayer(videoId)
-            val newPipeUrl = newPipeUrls.firstOrNull()?.second
-            if (!newPipeUrl.isNullOrEmpty() && isStreamUrlPlayable(newPipeUrl)) {
-                val cacheKey = "${videoId}_${getStreamQualityKey()}"
-                putBounded(lastResolvedUrls, videoId, newPipeUrl)
-                putBounded(streamUrlCache, cacheKey, CachedUrl(newPipeUrl, System.currentTimeMillis() + STREAM_URL_TTL_MS))
-                return@runCatching newPipeUrl
-            }
+            resolvePlayableNewPipeUrl(videoId)?.let { return@runCatching it }
 
             getStreamUrl(videoId).getOrThrow()
         }
