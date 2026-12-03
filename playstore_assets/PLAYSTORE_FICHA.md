@@ -119,7 +119,9 @@ Browse by folders, albums, artists, and local playlists with offline resilience,
 
 ## 5. Seguridad de Datos (Data Safety) y Política de Privacidad
 
-1. **URL de Política de Privacidad:** Obligatoria en Play Console (puedes subir un `PRIVACY_POLICY.md` a tu GitHub o usar GitHub Pages con el texto base de abajo).
+1. **URL de Política de Privacidad:** Obligatoria en Play Console.
+   - **URL publicada (GitHub Pages):** `https://kurtcobain2728.github.io/FritoMusic/privacy-policy.html`
+   - El código fuente de la página es [privacy-policy.html](file:///c:/Users/kurtc/Documents/FritoMusic/privacy-policy.html) (español + inglés).
    - **Resumen honesto de datos:** FritoMusic funciona de forma local en el dispositivo; solo realiza conexiones a servidores externos cuando el usuario reproduce/busca música online, consulta letras/carátulas, o introduce su propia clave API de IA (almacenada localmente con cifrado `EncryptedSharedPreferences`). No vende ni comparte datos personales con terceros para publicidad.
 2. **En Data Safety de Play Console:**
    - Si no usas Firebase Analytics ni AdMob ni cuentas propias de servidor FritoMusic, declara que la app **no recopila datos de usuario en servidores propios del desarrollador** (solo procesamiento efímero en funciones de red iniciadas por el usuario).

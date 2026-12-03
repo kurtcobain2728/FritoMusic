@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Política de Privacidad — FritoMusic</title>
+<meta name="description" content="Política de Privacidad de FritoMusic, reproductor de música para Android." />
+<style>
+  :root {
+    --bg: #0b0e17;
+    --card: #111423;
+    --text: #e6e9f2;
+    --muted: #9aa3b8;
+    --accent: #00e5ff;
+    --line: #232840;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 40px 20px 72px; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 20px; margin-bottom: 28px; }
+  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.02em; }
+  h2 { font-size: 1.2rem; margin: 36px 0 10px; color: var(--accent); letter-spacing: -0.01em; }
+  h3 { font-size: 1rem; margin: 20px 0 6px; }
+  p, li { color: var(--text); }
+  .meta { color: var(--muted); font-size: 0.9rem; margin: 0; }
+  .lang { font-size: 0.9rem; margin-top: 12px; }
+  .lang a { color: var(--accent); text-decoration: none; }
+  a { color: var(--accent); }
+  ul { padding-left: 22px; }
+  li { margin: 4px 0; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin: 18px 0;
+  }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 0.94rem; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  code { background: #1a1f33; padding: 1px 6px; border-radius: 5px; font-size: 0.9em; }
+  footer { margin-top: 48px; border-top: 1px solid var(--line); padding-top: 18px; color: var(--muted); font-size: 0.9rem; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 48px 0; }
+  @media (max-width: 560px) {
+    .wrap { padding: 28px 16px 56px; }
+    h1 { font-size: 1.55rem; }
+    table, thead, tbody, th, td, tr { display: block; }
+    thead { display: none; }
+    td { border: 0; padding: 4px 0; }
+    tr { border-bottom: 1px solid var(--line); padding: 10px 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>Política de Privacidad — FritoMusic</h1>
+    <p class="meta">Última actualización: 3 de diciembre de 2026 · Vigente desde: 3 de diciembre de 2026</p>
+    <p class="lang"><a href="#english">Read this policy in English ↓</a></p>
+  </header>
+
+  <p>
+    FritoMusic («la app») es un reproductor de música para Android desarrollado por
+    <strong>kurtcobain2728</strong> («el desarrollador»). Esta política explica qué información
+    procesa la app, dónde se almacena, con qué servicios se comunica y qué control tenés sobre ella.
+  </p>
+
+  <div class="card">
+    <strong>Resumen</strong>
+    <ul>
+      <li>La app funciona de forma local. <strong>No hay servidores propios ni cuentas de usuario en la nube.</strong></li>
+      <li>No usamos publicidad, ni herramientas de analítica, ni SDKs de rastreo.</li>
+      <li>No vendemos ni compartimos datos personales con terceros con fines publicitarios.</li>
+      <li>Tus listas, favoritos, historial y ajustes se guardan únicamente en tu dispositivo.</li>
+      <li>La app se conecta a Internet sólo cuando usás funciones online (buscar, reproducir en streaming,
+          letras, carátulas, traducción, funciones de IA o actualizaciones).</li>
+    </ul>
+  </div>
+
+  <h2>1. Información que se guarda en tu dispositivo</h2>
+  <p>La app guarda localmente, sin enviarla al desarrollador:</p>
+  <ul>
+    <li>Índice de tu biblioteca de audio local (rutas, títulos, artistas, álbumes y carátulas).</li>
+    <li>Listas de reproducción, favoritos, artistas favoritos, elementos ocultos y nombres personalizados.</li>
+    <li>Historial de reproducción, estadísticas de «Recap» y ajustes de calidad de streaming.</li>
+    <li>Preferencias de la app: tema visual, ecualizador, crossfade, temporizador, ajustes de descargas, etc.</li>
+    <li>Metadatos y carátulas de los archivos que descargás.</li>
+  </ul>
+  <p>Estos datos se eliminan al desinstalar la app o al usar «Borrar datos» en los ajustes de Android.</p>
+
+  <h2>2. Inicio de sesión opcional con Google</h2>
+  <p>
+    Algunas funciones online permiten iniciar sesión con una cuenta de Google. Si lo hacés, la sesión
+    (cookies y tokens) se guarda <strong>cifrada en tu dispositivo</strong> con el Android Keystore
+    (AES-256-GCM) y se usa únicamente para enviar esas cookies a los servicios de Google cuando la app
+    hace una petición en tu nombre. <strong>El desarrollador no recibe ni almacena tu sesión.</strong>
+    Podés cerrar la sesión desde la app en cualquier momento.
+  </p>
+
+  <h2>3. Claves de proveedores de IA</h2>
+  <p>
+    Las funciones de IA son opcionales y requieren una clave API que aportás vos. La clave se guarda
+    cifrada en el dispositivo (Android Keystore) y se envía sólo al proveedor que elijas cuando usás
+    esas funciones. No la enviamos al desarrollador ni a ningún otro servicio.
+  </p>
+
+  <h2>4. Conexiones a servicios de terceros</h2>
+  <p>
+    Cuando usás funciones online, la app realiza peticiones directas desde tu dispositivo a los
+    siguientes tipos de servicios. En todos los casos el proveedor recibe, como mínimo, tu dirección IP,
+    la consulta realizada y datos técnicos estándar de la petición (versión de la app, tipo de
+    dispositivo y cabeceras HTTP).
+  </p>
+  <table>
+    <thead>
+      <tr><th>Servicio</th><th>Para qué</th><th>Cuándo</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Plataformas de contenido audiovisual (YouTube / YouTube Music)</td>
+        <td>Búsqueda de contenido, reproducción en streaming y carátulas. Si iniciaste sesión, se envían las cookies de tu cuenta.</td>
+        <td>Al buscar o reproducir contenido online.</td>
+      </tr>
+      <tr>
+        <td>Proveedores de letras (LRCLIB, Musixmatch)</td>
+        <td>Buscar letras sincronizadas.</td>
+        <td>Al abrir las letras de una canción.</td>
+      </tr>
+      <tr>
+        <td>Catálogos y metadatos (Deezer, Spotify, SoundCloud, JioSaavn, Qobuz)</td>
+        <td>Importar o mostrar información de listas y álbumes.</td>
+        <td>Al usar la importación o el explorador online.</td>
+      </tr>
+      <tr>
+        <td>Google Translate</td>
+        <td>Traducir letras.</td>
+        <td>Sólo si activás la traducción de letras.</td>
+      </tr>
+      <tr>
+        <td>Proveedores de IA (OpenAI, Anthropic, Google Gemini, DeepSeek, Groq, OpenRouter, OpenCode Zen u otro configurado)</td>
+        <td>Procesar las consultas que escribís en las funciones de IA.</td>
+        <td>Sólo si configurás una clave y usás esas funciones.</td>
+      </tr>
+      <tr>
+        <td>GitHub</td>
+        <td>Consultar y descargar actualizaciones de la app.</td>
+        <td>Al comprobar actualizaciones.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>
+    Cada uno de estos servicios aplica su propia política de privacidad y sus propios términos. Te
+    recomendamos revisarlos. La app no controla ni se hace responsable de las prácticas de esos terceros.
+  </p>
+
+  <h2>5. Descargas y almacenamiento</h2>
+  <p>
+    Los archivos que descargás se escriben en el almacenamiento de tu dispositivo, en la carpeta que
+    elijas. Permanecen ahí hasta que los borres, incluso si desinstalás la app.
+  </p>
+
+  <h2>6. Copias de seguridad</h2>
+  <p>
+    La función de respaldo genera un archivo local con tus listas, favoritos y preferencias. Ese archivo
+    queda bajo tu control: si lo compartís con alguien o lo subís a un servicio en la nube, esa
+    información sale de tu dispositivo por tu decisión.
+  </p>
+
+  <h2>7. Permisos</h2>
+  <p>La app solicita permisos sólo para las funciones que usás, entre ellos:</p>
+  <ul>
+    <li><strong>Acceso a audio y almacenamiento</strong>: leer tu biblioteca local y guardar descargas.</li>
+    <li><strong>Internet y estado de red</strong>: streaming, letras, metadatos y actualizaciones.</li>
+    <li><strong>Notificaciones</strong>: control de reproducción y progreso de descargas.</li>
+    <li><strong>Optimización de batería</strong>: mantener la reproducción en segundo plano.</li>
+  </ul>
+  <p>Podés revocar cualquier permiso desde los ajustes de Android; algunas funciones dejarán de estar disponibles.</p>
+
+  <h2>8. Menores de edad</h2>
+  <p>
+    La app no está dirigida a menores de 13 años y no recopila deliberadamente información de menores.
+    Si creés que un menor nos envió información, escribinos y la eliminaremos.
+  </p>
+
+  <h2>9. Tus derechos y controles</h2>
+  <ul>
+    <li><strong>Borrar datos locales</strong>: desinstalá la app o usá «Borrar datos» en los ajustes de Android.</li>
+    <li><strong>Cerrar sesión</strong> de Google desde la app.</li>
+    <li><strong>Eliminar tu clave de IA</strong> desde los ajustes de las funciones de IA.</li>
+    <li><strong>Borrar descargas y copias de seguridad</strong> manualmente desde el almacenamiento.</li>
+  </ul>
+  <p>
+    Como el desarrollador no almacena datos personales en servidores propios, no hay información nuestra
+    que solicitar o eliminar. Aun así, podés escribirnos por cualquier consulta o reclamo.
+  </p>
+
+  <h2>10. Seguridad</h2>
+  <p>
+    Los secretos (cookies de sesión y claves API) se cifran en reposo con AES-256-GCM mediante el Android
+    Keystore. Las comunicaciones con servicios externos usan HTTPS. Ningún sistema es infalible: mantené
+    tu dispositivo actualizado y protegido.
+  </p>
+
+  <h2>11. Cambios en esta política</h2>
+  <p>
+    Podemos actualizar esta política para reflejar cambios en la app o en la normativa. Publicaremos la
+    versión vigente en esta misma URL e indicaremos la fecha de la última actualización en el encabezado.
+  </p>
+
+  <h2>12. Contacto</h2>
+  <p>
+    Por cualquier consulta sobre privacidad:
+    <a href="mailto:kurtcobain272829@gmail.com">kurtcobain272829@gmail.com</a>
+  </p>
+
+  <hr />
+
+  <h1 id="english">Privacy Policy — FritoMusic</h1>
+  <p class="meta">Last updated: December 3, 2026 · Effective: December 3, 2026</p>
+
+  <p>
+    FritoMusic (“the app”) is an Android music player developed by <strong>kurtcobain2728</strong>
+    (“the developer”). This policy explains what information the app processes, where it is stored,
+    which services it connects to, and what control you have over it.
+  </p>
+
+  <div class="card">
+    <strong>Summary</strong>
+    <ul>
+      <li>The app runs locally. <strong>There are no developer-run servers and no cloud user accounts.</strong></li>
+      <li>No advertising, no analytics, no tracking SDKs.</li>
+      <li>We do not sell or share personal data with third parties for advertising.</li>
+      <li>Your playlists, favorites, history and settings stay on your device.</li>
+      <li>The app connects to the Internet only when you use online features (search, streaming,
+          lyrics, artwork, translation, AI features or updates).</li>
+    </ul>
+  </div>
+
+  <h2>1. Data stored on your device</h2>
+  <ul>
+    <li>Index of your local audio library (paths, titles, artists, albums and artwork).</li>
+    <li>Playlists, favorites, favorite artists, hidden items and custom names.</li>
+    <li>Playback history, “Recap” statistics and streaming quality settings.</li>
+    <li>App preferences: theme, equalizer, crossfade, sleep timer, download settings, etc.</li>
+    <li>Metadata and artwork of the files you download.</li>
+  </ul>
+  <p>This data is removed when you uninstall the app or clear its data in Android settings.</p>
+
+  <h2>2. Optional Google sign-in</h2>
+  <p>
+    Some online features let you sign in with a Google account. If you do, the session (cookies and
+    tokens) is stored <strong>encrypted on your device</strong> using the Android Keystore
+    (AES-256-GCM) and is only used to send those cookies to Google services when the app makes a
+    request on your behalf. <strong>The developer never receives or stores your session.</strong>
+    You can sign out from within the app at any time.
+  </p>
+
+  <h2>3. AI provider keys</h2>
+  <p>
+    AI features are optional and require an API key that you provide. The key is stored encrypted on
+    your device and is sent only to the provider you choose when you use those features. It is never
+    sent to the developer.
+  </p>
+
+  <h2>4. Third-party connections</h2>
+  <p>
+    When you use online features, the app sends requests directly from your device to the following
+    types of services. In every case the provider receives at least your IP address, the query, and
+    standard request metadata (app version, device type, HTTP headers).
+  </p>
+  <table>
+    <thead>
+      <tr><th>Service</th><th>Purpose</th><th>When</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Audio/video content platforms (YouTube / YouTube Music)</td><td>Content search, streaming and artwork. If you are signed in, your account cookies are sent.</td><td>When you search or stream online content.</td></tr>
+      <tr><td>Lyrics providers (LRCLIB, Musixmatch)</td><td>Synced lyrics lookup.</td><td>When you open a song’s lyrics.</td></tr>
+      <tr><td>Catalog and metadata providers (Deezer, Spotify, SoundCloud, JioSaavn, Qobuz)</td><td>Import or display playlist and album information.</td><td>When you use online import or browsing.</td></tr>
+      <tr><td>Google Translate</td><td>Lyrics translation.</td><td>Only if you enable lyrics translation.</td></tr>
+      <tr><td>AI providers (OpenAI, Anthropic, Google Gemini, DeepSeek, Groq, OpenRouter, OpenCode Zen or another you configure)</td><td>Process the prompts you type in AI features.</td><td>Only if you configure a key and use those features.</td></tr>
+      <tr><td>GitHub</td><td>Check for and download app updates.</td><td>When checking for updates.</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Each of these services applies its own privacy policy and terms. We recommend reviewing them. The
+    app does not control and is not responsible for those third parties’ practices.
+  </p>
+
+  <h2>5. Downloads and storage</h2>
+  <p>
+    Downloaded files are written to your device storage in the folder you choose. They remain there
+    until you delete them, even if you uninstall the app.
+  </p>
+
+  <h2>6. Backups</h2>
+  <p>
+    The backup feature creates a local file with your playlists, favorites and preferences. That file
+    is under your control: if you share it or upload it to a cloud service, that information leaves
+    your device by your own decision.
+  </p>
+
+  <h2>7. Permissions</h2>
+  <ul>
+    <li><strong>Audio and storage access</strong>: read your local library and save downloads.</li>
+    <li><strong>Internet and network state</strong>: streaming, lyrics, metadata and updates.</li>
+    <li><strong>Notifications</strong>: playback controls and download progress.</li>
+    <li><strong>Battery optimization exemption</strong>: keep playback running in the background.</li>
+  </ul>
+  <p>You can revoke any permission in Android settings; some features will stop working.</p>
+
+  <h2>8. Children</h2>
+  <p>
+    The app is not directed to children under 13 and does not knowingly collect information from
+    children. If you believe a child sent us information, contact us and we will delete it.
+  </p>
+
+  <h2>9. Your choices and rights</h2>
+  <ul>
+    <li><strong>Delete local data</strong>: uninstall the app or clear its data in Android settings.</li>
+    <li><strong>Sign out</strong> of your Google account from within the app.</li>
+    <li><strong>Delete your AI key</strong> from the AI feature settings.</li>
+    <li><strong>Delete downloads and backups</strong> manually from storage.</li>
+  </ul>
+  <p>
+    Because the developer does not store personal data on developer-run servers, there is no data of
+    ours to request or delete. You can still contact us with any question or complaint.
+  </p>
+
+  <h2>10. Security</h2>
+  <p>
+    Secrets (session cookies and API keys) are encrypted at rest with AES-256-GCM using the Android
+    Keystore. Communications with external services use HTTPS. No system is infallible: keep your
+    device updated and protected.
+  </p>
+
+  <h2>11. Changes to this policy</h2>
+  <p>
+    We may update this policy to reflect changes in the app or in applicable law. The current version
+    will always be published at this URL, with the last-updated date shown at the top.
+  </p>
+
+  <h2>12. Contact</h2>
+  <p>
+    For any privacy question:
+    <a href="mailto:kurtcobain272829@gmail.com">kurtcobain272829@gmail.com</a>
+  </p>
+
+  <footer>
+    FritoMusic · Política de Privacidad / Privacy Policy · 2026
+  </footer>
+
+</div>
+</body>
+</html>
