@@ -7,7 +7,7 @@
         android:shortcutShortLabel="@string/shortcut_search">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="com.frito.music"
+            android:targetPackage="com.fritomusicc.app"
             android:targetClass="com.frito.music.MainActivity">
             <extra android:name="shortcut" android:value="search" />
         </intent>
@@ -20,7 +20,7 @@
         android:shortcutShortLabel="@string/shortcut_favorites">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="com.frito.music"
+            android:targetPackage="com.fritomusicc.app"
             android:targetClass="com.frito.music.MainActivity">
             <extra android:name="shortcut" android:value="favorites" />
         </intent>
@@ -33,7 +33,7 @@
         android:shortcutShortLabel="@string/shortcut_library">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="com.frito.music"
+            android:targetPackage="com.fritomusicc.app"
             android:targetClass="com.frito.music.MainActivity">
             <extra android:name="shortcut" android:value="library" />
         </intent>
@@ -46,7 +46,7 @@
         android:shortcutShortLabel="@string/shortcut_shuffle">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="com.frito.music"
+            android:targetPackage="com.fritomusicc.app"
             android:targetClass="com.frito.music.MainActivity">
             <extra android:name="shortcut" android:value="shuffle" />
         </intent>
