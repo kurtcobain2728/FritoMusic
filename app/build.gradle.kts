@@ -41,12 +41,13 @@ android {
 
     signingConfigs {
         val storeFilePath = signingProperties.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+        val resolvedStoreFile = storeFilePath?.let { rootProject.file(it) }?.takeIf { it.exists() }
         val storePasswordVal = signingProperties.getProperty("storePassword")?.takeIf { it.isNotBlank() }
         val keyAliasVal = signingProperties.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
         val keyPasswordVal = signingProperties.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
-        if (storeFilePath != null && storePasswordVal != null && keyAliasVal != null && keyPasswordVal != null) {
+        if (resolvedStoreFile != null && storePasswordVal != null && keyAliasVal != null && keyPasswordVal != null) {
             create("release") {
-                storeFile = rootProject.file(storeFilePath)
+                storeFile = resolvedStoreFile
                 storePassword = storePasswordVal
                 keyAlias = keyAliasVal
                 keyPassword = keyPasswordVal
@@ -56,6 +57,7 @@ android {
 
     buildTypes {
         release {
+            isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
@@ -138,4 +140,13 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
+
+gradle.taskGraph.whenReady {
+    val bundlingRelease = allTasks.any { it.path.endsWith(":bundleRelease") || it.name == "bundleRelease" }
+    if (bundlingRelease && android.signingConfigs.findByName("release") == null) {
+        throw org.gradle.api.GradleException(
+            "Falta configuracion de firma release (signing.properties y keystore). No se puede generar un .aab para Play Store firmado en modo debug."
+        )
+    }
 }
