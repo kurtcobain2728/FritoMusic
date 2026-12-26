@@ -20,12 +20,12 @@ val appVersionName = (project.findProperty("APP_VERSION_NAME") as? String)?.take
 
 android {
     namespace = "com.frito.music"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.fritomusicc.app"
+        applicationId = "com.fritomusic.app"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersionName
 
@@ -131,6 +131,13 @@ dependencies {
     implementation(libs.room.runtime)
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
+
+    // In-app updates de Google Play (consulta de version publicada en la tienda)
+    implementation("com.google.android.play:app-update:2.1.0")
+
+    // Descifrado de firma / n-param del player de YouTube (reemplaza al parser de NewPipe)
+    // Se usa el artefacto JVM (Kotlin puro, sin Android) para no exigir compileSdk 37.
+    implementation("com.github.MetrolistGroup.quackjs:quackjs-jvm:0.1.4")
 
     // Testing
     testImplementation("junit:junit:4.13.2")

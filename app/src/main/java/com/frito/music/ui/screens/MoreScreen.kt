@@ -121,7 +121,7 @@ fun MoreScreen(
                     isCheckingUpdate = false
                 }
                 .onFailure { err ->
-                    updateCheckError = err.localizedMessage ?: "Error al conectar con GitHub"
+                    updateCheckError = err.localizedMessage ?: "No se pudo consultar Play Store"
                     isCheckingUpdate = false
                 }
         }
@@ -165,6 +165,25 @@ fun MoreScreen(
         }
     }
 
+    val powerManager = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+    val batteryUnrestricted = powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+
+    fun openBatterySettings() {
+        val intents = listOf(
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+            }
+        )
+        for (intent in intents) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {}
+        }
+    }
+
     val aiConfig by com.frito.music.data.ai.FritoAiManager.config.collectAsState()
     val aiSubtitle = when {
         aiConfig.isRecommendationsActive -> "Activo • ${aiConfig.provider.displayName} (${aiConfig.model})"
@@ -187,6 +206,12 @@ fun MoreScreen(
         MenuItem("Apariencia", "Pixel Art, Cyberpunk, Walkman, Vaporwave, Frutiger Aero, Liquid Glass y .fritotheme", Icons.Default.Palette, Color(0xFF9C27B0)) { onNavigateToAppearance() },
         MenuItem("Ubicación de Descarga", currentDownloadDir, Icons.Default.Folder, Color(0xFFFF9800)) { showDownloadDirDialog = true },
         MenuItem("Reproductor Predeterminado", "Configurar en ajustes de Android", Icons.Default.CheckCircle, Color(0xFF2196F3)) { openDefaultApps() },
+        MenuItem(
+            "Optimización de Batería",
+            if (batteryUnrestricted) "Sin restricciones activas" else "Evitar cortes con la pantalla apagada",
+            Icons.Default.BatteryFull,
+            Color(0xFF00E676)
+        ) { openBatterySettings() },
         MenuItem("Gestor de Descargas", "Ver estado, progreso y reintentar descargas", Icons.Default.DownloadDone, Color(0xFF4CAF50)) { onNavigateToDownloadsManager() },
         MenuItem("Donaciones", "Apoya el proyecto", Icons.Default.CardGiftcard, Color(0xFFFFC107)) { onNavigateToDonations() },
         MenuItem(
@@ -412,7 +437,7 @@ fun MoreScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "Nueva versión: v${info.latestVersion}",
+                                        text = "Nueva versión disponible",
                                         color = Color(0xFF00E5FF),
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 15.sp
@@ -449,7 +474,9 @@ fun MoreScreen(
                                         .verticalScroll(rememberScrollState())
                                 ) {
                                     Text(
-                                        text = info.releaseNotes,
+                                        text = info.releaseNotes.ifBlank {
+                                            "Actualizá desde Play Store para obtener la última versión."
+                                        },
                                         color = appColors.textSecondary,
                                         fontSize = 12.sp,
                                         lineHeight = 17.sp
@@ -520,48 +547,15 @@ fun MoreScreen(
             },
             confirmButton = {
                 when {
-                    updateInfo != null && updateInfo!!.isUpdateAvailable && downloadedApkFile != null -> {
+                    updateInfo != null && updateInfo!!.isUpdateAvailable -> {
                         Button(
                             onClick = {
-                                AppUpdateManager.installApk(context, downloadedApkFile!!)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E676))
-                        ) {
-                            Text("Instalar Ahora", color = Color.Black, fontWeight = FontWeight.Bold)
-                        }
-                    }
-
-                    updateInfo != null && updateInfo!!.isUpdateAvailable && !isDownloadingApk -> {
-                        Button(
-                            onClick = {
-                                val info = updateInfo ?: return@Button
-                                val apkUrl = info.apkUrl ?: return@Button
-                                val fileName = info.apkName ?: "FritoMusic-v${info.latestVersion}.apk"
-
-                                isDownloadingApk = true
-                                downloadError = null
-                                downloadProgress = 0f
-                                downloadedBytes = 0L
-                                totalBytes = 0L
-
-                                coroutineScope.launch {
-                                    AppUpdateManager.downloadApk(context, apkUrl, fileName) { prog, read, tot ->
-                                        downloadProgress = prog
-                                        downloadedBytes = read
-                                        totalBytes = tot
-                                    }.onSuccess { file ->
-                                        downloadedApkFile = file
-                                        isDownloadingApk = false
-                                        AppUpdateManager.installApk(context, file)
-                                    }.onFailure { err ->
-                                        downloadError = err.localizedMessage ?: "Error desconocido"
-                                        isDownloadingApk = false
-                                    }
-                                }
+                                showUpdateDialog = false
+                                AppUpdateManager.openStorePage(context)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF))
                         ) {
-                            Text("Descargar e Instalar", color = Color.Black, fontWeight = FontWeight.Bold)
+                            Text("Actualizar en Play Store", color = Color.Black, fontWeight = FontWeight.Bold)
                         }
                     }
 

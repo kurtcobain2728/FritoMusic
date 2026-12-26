@@ -138,7 +138,7 @@ class NewPipeUtils(
                 url,
             )
         } catch (e: Exception) {
-            // Don't print stack trace - caller handles errors
+            android.util.Log.w("NewPipeUtils", "getStreamUrl fallo: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
 }

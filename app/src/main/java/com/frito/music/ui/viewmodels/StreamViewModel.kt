@@ -81,6 +81,23 @@ class StreamViewModel : ViewModel() {
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    /**
+     * Convierte errores crudos de YouTube (HTML de "Sorry...", 403, etc.) en
+     * mensajes entendibles para el usuario.
+     */
+    private fun friendlyError(raw: String?, fallback: String): String {
+        val m = raw.orEmpty()
+        return when {
+            m.contains("Sorry...", ignoreCase = true) ||
+                (m.contains("403") && m.contains("html", ignoreCase = true)) ->
+                "YouTube bloqueó temporalmente las búsquedas. Probá de nuevo en unos minutos."
+            m.contains("<html", ignoreCase = true) ->
+                "YouTube devolvió una respuesta inesperada. Probá de nuevo en unos minutos."
+            m.isBlank() -> fallback
+            else -> m
+        }
+    }
+
     // Error exclusivo de reproducción (resolución de URL). Separado de
     // errorMessage para que un fallo al reproducir no "sangre" a las pantallas
     // de detalle que muestran errores de carga.
@@ -461,7 +478,7 @@ class StreamViewModel : ViewModel() {
                     }
                     .onFailure { error ->
                         if (error !is kotlinx.coroutines.CancellationException) {
-                            _errorMessage.value = error.message ?: "Error searching"
+                            _errorMessage.value = friendlyError(error.message, "Error searching")
                         }
                         _searchResults.value = null
                     }
@@ -533,7 +550,11 @@ class StreamViewModel : ViewModel() {
                 }
                 loadLyrics(startTrack.videoId)
             } else {
-                _playbackError.value = "No se pudo reproducir desde ninguna fuente"
+                _playbackError.value = if (com.frito.music.data.network.yt.YouTubeRepository.lastFailureWasBotCheck) {
+                    "YouTube pidió verificar tu sesión. Cerrá sesión de YouTube en Más y volvé a iniciarla"
+                } else {
+                    "No se pudo reproducir desde ninguna fuente"
+                }
                 playerViewModel.clearPreparingAudio()
             }
         }

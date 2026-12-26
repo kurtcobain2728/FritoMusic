@@ -21,6 +21,7 @@ import com.frito.music.data.repository.StreamHistoryManager
 import com.frito.music.data.repository.SubscriptionsManager
 import com.frito.music.data.repository.YouTubeLoginManager
 import com.frito.music.downloader.OnlineMusicDownloadWorker
+import com.frito.music.utils.potoken.PagePoToken
 import com.frito.music.utils.potoken.PoTokenGenerator
 
 class FritoMusicApplication : Application(), ImageLoaderFactory {
@@ -29,6 +30,7 @@ class FritoMusicApplication : Application(), ImageLoaderFactory {
         FritoDatabase.getInstance(this)
         com.frito.music.ui.theme.FritoThemeEngine.init(this)
         PoTokenGenerator.init(this)
+        PagePoToken.init(this)
         YouTubeLoginManager.init(this)
         YouTubeLoginManager.loadLoginToYouTube()
         FavoriteArtistsManager.init(this)

@@ -12,7 +12,10 @@ import com.frito.music.BuildConfig
 import com.frito.music.data.network.yt.PlaybackHttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import org.json.JSONArray
@@ -112,128 +115,44 @@ object AppUpdateManager {
         return ALLOWED_APK_HOSTS.any { allowed -> host == allowed || host.endsWith(".$allowed") }
     }
 
+    /**
+     * Consulta Google Play para saber si hay una version nueva publicada de esta app.
+     * La fuente es la ficha de Play Store (no GitHub): requiere que la app este instalada
+     * desde Play Store. La descarga e instalacion las maneja Play.
+     */
     suspend fun checkUpdate(context: Context): Result<UpdateInfo> = withContext(Dispatchers.IO) {
         val currentVersion = getAppVersion(context)
-        val client = PlaybackHttpClient.client
-
-        val request = Request.Builder()
-            .url(API_LATEST)
-            .header("Accept", "application/vnd.github.v3+json")
-            .header("User-Agent", "FritoMusic-Android-App")
-            .build()
 
         try {
-            var releaseObj: JSONObject? = null
-            var noReleasesPublished = false
-
-            client.newCall(request).execute().use { response ->
-                val jsonString = response.body.string()
-                if (response.isSuccessful && jsonString.isNotBlank()) {
-                    releaseObj = JSONObject(jsonString)
-                } else if (response.code == 404) {
-                    val listRequest = Request.Builder()
-                        .url(API_ALL_RELEASES)
-                        .header("Accept", "application/vnd.github.v3+json")
-                        .header("User-Agent", "FritoMusic-Android-App")
-                        .build()
-                    client.newCall(listRequest).execute().use { listResp ->
-                        if (!listResp.isSuccessful) {
-                            return@withContext Result.failure(
-                                Exception("Error de GitHub HTTP ${listResp.code}")
-                            )
-                        }
-                        val listJson = listResp.body.string()
-                        if (listJson.isNotBlank()) {
-                            val arr = JSONArray(listJson)
-                            for (i in 0 until arr.length()) {
-                                val candidate = arr.getJSONObject(i)
-                                if (!candidate.optBoolean("draft", false) &&
-                                    !candidate.optBoolean("prerelease", false)
-                                ) {
-                                    releaseObj = candidate
-                                    break
-                                }
-                            }
-                            if (releaseObj == null) {
-                                noReleasesPublished = true
-                            }
-                        } else {
-                            noReleasesPublished = true
-                        }
-                    }
-                } else {
-                    return@withContext Result.failure(
-                        Exception("Error al consultar GitHub (HTTP ${response.code})")
-                    )
-                }
+            val manager = com.google.android.play.core.appupdate.AppUpdateManagerFactory.create(context)
+            val info = suspendCancellableCoroutine<com.google.android.play.core.appupdate.AppUpdateInfo> { cont ->
+                manager.appUpdateInfo
+                    .addOnSuccessListener { result -> if (cont.isActive) cont.resume(result) }
+                    .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
             }
 
-            if (releaseObj == null && noReleasesPublished) {
-                return@withContext Result.success(
-                    UpdateInfo(
-                        isUpdateAvailable = false,
-                        isUpToDate = true,
-                        currentVersion = currentVersion,
-                        latestVersion = currentVersion,
-                        releaseTitle = "Versión actual",
-                        releaseNotes = "No se encontraron nuevas versiones publicadas en GitHub.",
-                        apkUrl = null,
-                        apkName = null,
-                        apkSizeBytes = 0L
-                    )
-                )
-            }
-
-            val release = releaseObj ?: return@withContext Result.failure(
-                Exception("Respuesta vacía de GitHub")
-            )
-
-            val tagName = release.optString("tag_name", "").trim()
-            val cleanTagName = tagName.removePrefix("v").removePrefix("V")
-            val releaseName = release.optString("name", tagName)
-            val releaseNotes = release.optString("body", "Sin notas de versión disponibles.")
-
-            val assets = release.optJSONArray("assets")
-            var apkUrl: String? = null
-            var apkName: String? = null
-            var apkSize = 0L
-
-            if (assets != null) {
-                for (i in 0 until assets.length()) {
-                    val asset = assets.getJSONObject(i)
-                    val name = asset.optString("name", "")
-                    val url = asset.optString("browser_download_url", "")
-                    if ((name.endsWith(".apk", ignoreCase = true) || url.endsWith(".apk", ignoreCase = true)) &&
-                        isAllowedDownloadUrl(url)
-                    ) {
-                        apkUrl = url
-                        apkName = File(name).name.ifBlank { "FritoMusic-v$cleanTagName.apk" }
-                        apkSize = asset.optLong("size", 0L)
-                        break
-                    }
-                }
-            }
-
-            val isNewer = isNewerVersion(cleanTagName, currentVersion)
-            val hasApk = !apkUrl.isNullOrEmpty()
+            val availableCode = info.availableVersionCode().toLong()
+            val isAvailable = info.updateAvailability() ==
+                com.google.android.play.core.install.model.UpdateAvailability.UPDATE_AVAILABLE &&
+                availableCode > BuildConfig.VERSION_CODE
 
             Result.success(
                 UpdateInfo(
-                    isUpdateAvailable = isNewer && hasApk,
-                    isUpToDate = !isNewer,
+                    isUpdateAvailable = isAvailable,
+                    isUpToDate = !isAvailable,
                     currentVersion = currentVersion,
-                    latestVersion = cleanTagName.ifBlank { currentVersion },
-                    releaseTitle = releaseName,
-                    releaseNotes = releaseNotes,
-                    apkUrl = apkUrl,
-                    apkName = apkName ?: "FritoMusic-v$cleanTagName.apk",
-                    apkSizeBytes = apkSize
+                    latestVersion = if (isAvailable) availableCode.toString() else currentVersion,
+                    releaseTitle = "",
+                    releaseNotes = "",
+                    apkUrl = null,
+                    apkName = null,
+                    apkSizeBytes = 0L
                 )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            android.util.Log.e("AppUpdateManager", "Error al verificar actualización", e)
+            android.util.Log.e("AppUpdateManager", "Error al consultar Play Store", e)
             Result.failure(e)
         }
     }
@@ -308,72 +227,20 @@ object AppUpdateManager {
         }
     }
 
-    fun installApk(context: Context, apkFile: File) {
-        if (!apkFile.exists()) {
-            Toast.makeText(context, "El archivo de actualización no fue encontrado", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        // Verificar que el APK corresponde a este mismo applicationId antes de invocar el instalador
-        val archiveInfo = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageArchiveInfo(
-                    apkFile.absolutePath,
-                    PackageManager.PackageInfoFlags.of(0)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
-            }
-        }.getOrNull()
-
-        if (archiveInfo == null || archiveInfo.packageName != context.packageName) {
-            apkFile.delete()
-            Toast.makeText(
-                context,
-                "El paquete APK descargado no es válido para esta aplicación",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (!context.packageManager.canRequestPackageInstalls()) {
-                try {
-                    val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                        data = Uri.parse("package:${context.packageName}")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    context.startActivity(settingsIntent)
-                    Toast.makeText(
-                        context,
-                        "Habilita el permiso para instalar la actualización",
-                        Toast.LENGTH_LONG
-                    ).show()
-                } catch (e: Exception) {
-                    android.util.Log.w("AppUpdateManager", "No se pudo abrir ajustes de fuentes desconocidas", e)
-                }
-                return
-            }
-        }
-
-        try {
-            val contentUri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.provider",
-                apkFile
-            )
-
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(installIntent)
-        } catch (e: Exception) {
-            android.util.Log.e("AppUpdateManager", "Error al iniciar instalador", e)
-            Toast.makeText(context, "No se pudo iniciar el instalador: ${e.message}", Toast.LENGTH_LONG).show()
-        }
+    /**
+     * Abre la ficha de la app en Google Play. Las actualizaciones se entregan por Play Store:
+     * la app ya no descarga ni instala APK por su cuenta.
+     */
+    fun openStorePage(context: Context) {
+        val packageName = context.packageName
+        val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val webIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://play.google.com/store/apps/details?id=$packageName")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(marketIntent) }
+            .onFailure { runCatching { context.startActivity(webIntent) } }
     }
 
     fun formatFileSize(bytes: Long): String {

@@ -1,6 +1,7 @@
 [versions]
 ktor = "3.4.0"
 newpipe = "v0.25.2"
+quackjs = "0.1.4"
 desugaring = "2.1.5"
 kotlin = "2.3.10"
 ksp = "2.3.10"
@@ -13,6 +14,7 @@ ktor-client-content-negotiation = { module = "io.ktor:ktor-client-content-negoti
 ktor-serialization-json = { module = "io.ktor:ktor-serialization-kotlinx-json", version.ref = "ktor" }
 ktor-client-encoding = { module = "io.ktor:ktor-client-encoding", version.ref = "ktor" }
 newpipeextractor = { module = "com.github.TeamNewPipe:NewPipeExtractor", version.ref = "newpipe" }
+quackjs = { group = "com.github.MetrolistGroup.quackjs", name = "quackjs", version.ref = "quackjs" }
 desugaring = { module = "com.android.tools:desugar_jdk_libs_nio", version.ref = "desugaring" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version = "1.7.3" }
 room-runtime = { module = "androidx.room:room-runtime", version.ref = "room" }

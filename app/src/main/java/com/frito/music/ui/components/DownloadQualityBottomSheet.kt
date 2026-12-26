@@ -122,7 +122,9 @@ internal fun DownloadQualitySheetContent(
 
     fun hasStoragePermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
+            // En Android 11+ las descargas se guardan via MediaStore (Music/FritoMusic),
+            // por lo que ya no se requiere acceso a todos los archivos.
+            true
         } else {
             ContextCompat.checkSelfPermission(
                 context,

@@ -103,14 +103,14 @@ object YouTubeRepository {
     @Volatile
     private var signatureTimestampAtMs: Long = 0L
 
-    private fun getSignatureTimestamp(videoId: String): Int? {
+    private suspend fun getSignatureTimestamp(videoId: String): Int? {
         val now = System.currentTimeMillis()
         val cached = signatureTimestampCache
         if (cached != null && now - signatureTimestampAtMs < STS_TTL_MS) {
             return cached
         }
         return try {
-            NewPipeExtractor.getSignatureTimestamp(videoId).getOrNull()?.also {
+            (PlayerCipher.signatureTimestamp() ?: NewPipeExtractor.getSignatureTimestamp(videoId).getOrNull())?.also {
                 signatureTimestampCache = it
                 signatureTimestampAtMs = now
             }
@@ -217,18 +217,18 @@ object YouTubeRepository {
     private fun getClientsForCodec(preferredCodec: com.frito.music.data.preferences.AudioCodecPreference): List<YouTubeClient> {
         return when (preferredCodec) {
             com.frito.music.data.preferences.AudioCodecPreference.OPUS -> listOf(
-                MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
-                ANDROID_VR_1_43_32, WEB_REMIX, WEB, ANDROID_CREATOR, TVHTML5,
+                WEB_REMIX, MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
+                ANDROID_VR_1_43_32, WEB, ANDROID_CREATOR, TVHTML5,
                 ANDROID_UNPLUGGED, IOS_MUSIC, IOS, IPADOS, ANDROID_TESTSUITE, VISIONOS
             )
             com.frito.music.data.preferences.AudioCodecPreference.AAC -> listOf(
-                MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
-                WEB_REMIX, WEB, ANDROID_CREATOR, TVHTML5, IOS_MUSIC, IOS, IPADOS,
+                WEB_REMIX, MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
+                WEB, ANDROID_CREATOR, TVHTML5, IOS_MUSIC, IOS, IPADOS,
                 ANDROID_VR_1_43_32, ANDROID_UNPLUGGED, ANDROID_TESTSUITE, VISIONOS
             )
             com.frito.music.data.preferences.AudioCodecPreference.AUTO -> listOf(
-                MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
-                ANDROID_VR_1_43_32, WEB_REMIX, WEB, ANDROID_CREATOR, TVHTML5,
+                WEB_REMIX, MOBILE, ANDROID_MUSIC, ANDROID_VR_1_61_48, ANDROID_VR_NO_AUTH,
+                ANDROID_VR_1_43_32, WEB, ANDROID_CREATOR, TVHTML5,
                 ANDROID_UNPLUGGED, IOS_MUSIC, IOS, IPADOS, ANDROID_TESTSUITE, VISIONOS
             )
         }
@@ -241,6 +241,15 @@ object YouTubeRepository {
     /** Último cliente que produjo un stream reproducible (se prueba primero). */
     @Volatile
     private var lastSuccessfulClientKey: String? = null
+
+    /** true si YouTube respondió con el desafío anti-bot ("no eres un bot") en el último intento. */
+    @Volatile
+    private var botCheckDetected = false
+
+    /** Expuesto para la UI: el último fallo de resolución fue por verificación anti-bot. */
+    @Volatile
+    var lastFailureWasBotCheck: Boolean = false
+        private set
 
     // Persistencia del último cliente exitoso entre sesiones: la primera
     // canción de cada sesión ya no paga la cola de clientes que fallan.
@@ -297,15 +306,24 @@ object YouTubeRepository {
         }
     }
 
-    private fun signatureTimestampFor(client: YouTubeClient, videoId: String): Int? {
+    private suspend fun signatureTimestampFor(client: YouTubeClient, videoId: String): Int? {
         if (!client.useSignatureTimestamp) return null
         return getSignatureTimestamp(videoId)
     }
 
     private suspend fun poTokenFor(client: YouTubeClient, videoId: String): PoTokenResult? {
         if (!client.useWebPoTokens) return null
-        val sessionId = YouTube.dataSyncId ?: YouTube.visitorData ?: return null
-        return runCatching { poTokenGenerator.getWebClientPoToken(videoId, sessionId) }.getOrNull()
+        // El PoToken de sesion se liga al visitorData (identidad que viaja en el
+        // context del request), no al dataSyncId de la cuenta.
+        val visitorData = YouTube.visitorData?.takeIf { it.isNotBlank() }
+            ?: YouTube.refreshVisitorData().getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return null
+        if (YouTube.cookie != null) {
+            runCatching {
+                com.frito.music.data.repository.YouTubeLoginManager.saveVisitorData(visitorData)
+            }
+        }
+        return runCatching { poTokenGenerator.getWebClientPoToken(videoId, visitorData) }.getOrNull()
     }
 
     /** Ordena formatos de audio según calidad y códec seleccionados por el usuario (Alta, Normal, Baja / OPUS, AAC, Auto). */
@@ -349,15 +367,52 @@ object YouTubeRepository {
         return result
     }
 
-    private fun findUrlOrNull(
+    private suspend fun findUrlOrNull(
         format: PlayerResponse.StreamingData.Format,
         videoId: String,
         client: YouTubeClient,
     ): String? {
-        val url = NewPipeExtractor.getStreamUrl(format, videoId)
-            ?: format.url
-            ?: return null
-        return StreamClientUtils.patchClientVersion(url, client.clientVersion)
+        // 1) URL directa (clientes móviles / VISIONOS)
+        format.url?.let { return StreamClientUtils.patchClientVersion(it, client.clientVersion) }
+
+        // 2) signatureCipher: descifrar con QuackJS (el parser de NewPipe ya no reconoce el player actual)
+        val cipher = format.signatureCipher ?: format.cipher
+        if (!cipher.isNullOrBlank()) {
+            val params = parseCipherParams(cipher)
+            val s = params["s"]
+            val sp = params["sp"] ?: "signature"
+            val url = params["url"]
+            android.util.Log.i("YouTubeRepository", "cipher itag=${format.itag}: s=${!s.isNullOrBlank()} sp=$sp url=${!url.isNullOrBlank()}")
+            if (!s.isNullOrBlank() && !url.isNullOrBlank()) {
+                val sig = PlayerCipher.decipherSignature(s)
+                if (!sig.isNullOrBlank()) {
+                    val withSig = appendQueryParam(url, sp, sig)
+                    val withN = PlayerCipher.transformN(withSig)
+                    return StreamClientUtils.patchClientVersion(withN, client.clientVersion)
+                }
+            }
+        }
+
+        // 3) Fallback: NewPipeExtractor
+        val np = NewPipeExtractor.getStreamUrl(format, videoId) ?: return null
+        return StreamClientUtils.patchClientVersion(np, client.clientVersion)
+    }
+
+    private fun parseCipherParams(cipher: String): Map<String, String> {
+        val out = HashMap<String, String>()
+        cipher.split('&').forEach { pair ->
+            val i = pair.indexOf('=')
+            if (i > 0) {
+                out[android.net.Uri.decode(pair.substring(0, i))] =
+                    android.net.Uri.decode(pair.substring(i + 1))
+            }
+        }
+        return out
+    }
+
+    private fun appendQueryParam(url: String, key: String, value: String): String {
+        val sep = if (url.contains('?')) "&" else "?"
+        return "$url$sep$key=${android.net.Uri.encode(value)}"
     }
 
     private fun extractCodec(mimeType: String): String? =
@@ -664,13 +719,23 @@ object YouTubeRepository {
         videoId: String,
         client: YouTubeClient
     ): ClientResolutionMatch? {
-        val poToken = poTokenFor(client, videoId)
+        // WEB_REMIX: PoToken de la pagina real (PagePoToken) con SU visitorData y version de cliente.
+        val pageToken = if (client.clientName == "WEB_REMIX") {
+            com.frito.music.utils.potoken.PagePoToken.forClient("WEB_REMIX")?.mint(videoId)
+        } else null
+        val effectiveClient = client
+        val poToken = if (pageToken != null) {
+            PoTokenResult(pageToken.token, pageToken.token)
+        } else {
+            poTokenFor(client, videoId)
+        }
         val response = YouTube.player(
             videoId = videoId,
             playlistId = null,
-            client = client,
-            signatureTimestamp = signatureTimestampFor(client, videoId),
-            poToken = poToken?.playerRequestPoToken
+            client = effectiveClient,
+            signatureTimestamp = signatureTimestampFor(effectiveClient, videoId),
+            poToken = poToken?.playerRequestPoToken,
+            visitorDataOverride = pageToken?.visitorData
         ).getOrNull()
         if (response == null) {
             android.util.Log.d("YouTubeRepository", "  ${client.clientName}@${client.clientVersion}: sin respuesta /player")
@@ -678,9 +743,15 @@ object YouTubeRepository {
         }
 
         if (response.playabilityStatus.status != "OK") {
+            val reason = response.playabilityStatus.reason.orEmpty()
+            if (reason.contains("no eres un bot", ignoreCase = true) ||
+                reason.contains("not a bot", ignoreCase = true)
+            ) {
+                botCheckDetected = true
+            }
             android.util.Log.d(
                 "YouTubeRepository",
-                "  ${client.clientName}: status=${response.playabilityStatus.status} reason=${response.playabilityStatus.reason}"
+                "  ${client.clientName}: status=${response.playabilityStatus.status} reason=$reason"
             )
             return null
         }
@@ -694,7 +765,7 @@ object YouTubeRepository {
         response.videoDetails?.musicVideoType?.let { registerVideoType(videoId, it) }
 
         val expectedDurationMs = response.videoDetails?.lengthSeconds?.toLongOrNull()?.times(1000L)
-        for (format in selectAudioFormatCandidates(response).take(6)) {
+        for (format in selectAudioFormatCandidates(response).take(3)) {
             if (expectedDurationMs != null && isLikelyPreview(format, expectedDurationMs)) continue
 
             val baseUrl = findUrlOrNull(format, videoId, client)
@@ -833,6 +904,7 @@ object YouTubeRepository {
     }
 
     private suspend fun resolveRemote(videoId: String): ResolvedRemoteResult? {
+        botCheckDetected = false
         val isLoggedIn = !YouTube.cookie.isNullOrBlank()
         val preferredCodec = appContext?.let { com.frito.music.data.preferences.StreamQualityPreferences.getCodecPreference(it) }
             ?: com.frito.music.data.preferences.AudioCodecPreference.AUTO
@@ -878,9 +950,20 @@ object YouTubeRepository {
             return commitResolvedMatch(videoId, hedgedWinner)
         }
 
+        // Si YouTube ya pidió verificación anti-bot, no gastar los 12 clientes restantes:
+        // el llamador rota el visitorData y reintenta.
+        if (botCheckDetected) {
+            android.util.Log.w("YouTubeRepository", "resolveRemote: bot-check detectado; corto la cascada para rotar visitorData ($videoId)")
+            return null
+        }
+
         for (client in eligibleClients.drop(1 + hedges.size)) {
             tryResolveWithClient(videoId, client)?.let {
                 return commitResolvedMatch(videoId, it)
+            }
+            if (botCheckDetected) {
+                android.util.Log.w("YouTubeRepository", "resolveRemote: bot-check detectado a mitad de cascada; corto ($videoId)")
+                return null
             }
         }
 
@@ -890,6 +973,7 @@ object YouTubeRepository {
 
     suspend fun getStreamUrl(videoId: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            lastFailureWasBotCheck = false
             val mirrorId = mirroredVideoIds[videoId]
             if (!mirrorId.isNullOrBlank() && mirrorId != videoId) {
                 getCachedStreamUrl(mirrorId)?.let { return@runCatching it }
@@ -906,14 +990,24 @@ object YouTubeRepository {
 
             var resolved = resolveRemote(videoId)
 
-            // Mitigación anti bot-detection: si todo falló como invitado,
-            // rotar la sesión guest (identidad nueva) y reintentar una vez.
-            if (resolved == null && YouTube.cookie == null) {
-                runCatching { YouTube.refreshVisitorData() }
-                    .onSuccess {
-                        android.util.Log.i("YouTubeRepository", "Sesión guest rotada; reintentando $videoId")
+            // Anti bot-check: si la cascada falla (con o sin sesion), rotar el
+            // visitorData (identidad con la que YouTube evalua la sesion),
+            // persistirlo en el perfil activo y reintentar una vez.
+            if (resolved == null) {
+                val rotated = YouTube.refreshVisitorData().getOrNull()
+                if (!rotated.isNullOrBlank()) {
+                    lastSuccessfulClientKey = null
+                    if (YouTube.cookie != null) {
+                        runCatching {
+                            com.frito.music.data.repository.YouTubeLoginManager.saveVisitorData(rotated)
+                        }
                     }
-                resolved = resolveRemote(videoId)
+                    android.util.Log.i(
+                        "YouTubeRepository",
+                        "visitorData rotado (conSesion=${YouTube.cookie != null}); reintentando $videoId"
+                    )
+                    resolved = resolveRemote(videoId)
+                }
             }
 
             if (resolved != null) {
@@ -925,6 +1019,7 @@ object YouTubeRepository {
             // Fallback final NewPipe directo
             resolvePlayableNewPipeUrl(videoId)?.let { return@runCatching it }
 
+            lastFailureWasBotCheck = botCheckDetected
             throw Exception("No se pudo resolver el stream con ningún cliente")
         }
     }

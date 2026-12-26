@@ -21,8 +21,6 @@ class PoTokenGenerator {
     private var webPoTokenGenerator: PoTokenWebView? = null
 
     suspend fun getWebClientPoToken(videoId: String, sessionId: String): PoTokenResult? {
-        // Desactivado hasta integrar un runtime BotGuard/WebPoMinter completo en assets/po_token.html
-        // (evita levantar WebViews innecesarios que siempre fallan en silencio).
         if (!ENABLED || !webViewSupported || webViewBadImpl) return null
 
         return try {
@@ -97,7 +95,10 @@ class PoTokenGenerator {
     }
 
     companion object {
-        const val ENABLED = false
+        // Runtime BotGuard/WebPoMinter completo en assets/po_token.html.
+        // Con el descifrado de firma via QuackJS (PlayerCipher), WEB_REMIX + PoToken es la via
+        // estable: no depende del bot-check de la sesion ni de VISIONOS.
+        const val ENABLED = true
 
         @Volatile
         private var appContext: Context? = null

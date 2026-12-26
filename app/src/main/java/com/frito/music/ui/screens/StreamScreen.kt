@@ -386,7 +386,7 @@ fun StreamScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "No se pudo reproducir: ${playbackError}. Toca para cerrar.",
+                        text = "${playbackError}. Toca para cerrar.",
                         color = Color(0xFFEF9A9A),
                         fontSize = 12.sp,
                         modifier = Modifier.weight(1f)

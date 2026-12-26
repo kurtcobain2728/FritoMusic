@@ -39,6 +39,7 @@ import kotlin.coroutines.resumeWithException
 class PoTokenWebView private constructor(
     context: Context,
     private val continuation: Continuation<PoTokenWebView>,
+    private val bootstrap: PageBootstrap? = null,
 ) {
     private val webView = WebView(context)
     private val scope = MainScope()
@@ -119,8 +120,52 @@ class PoTokenWebView private constructor(
                 webView.context.assets.open("po_token.html").bufferedReader().use { it.readText() }
             }
 
-            val data = html.replaceFirst("</script>", "\n$JS_INTERFACE.downloadAndRunBotguard()</script>")
-            webView.loadDataWithBaseURL("https://www.youtube.com", data, "text/html", "utf-8", null)
+            val entryPoint = if (bootstrap != null) "runPageChallenge" else "downloadAndRunBotguard"
+            val data = html.replaceFirst("</script>", "\n$JS_INTERFACE.$entryPoint()</script>")
+            webView.loadDataWithBaseURL(bootstrap?.origin ?: "https://www.youtube.com", data, "text/html", "utf-8", null)
+        }
+    }
+
+    /**
+     * Challenge de la página real de YouTube (PagePoToken): usa el program/globalName/interpreter
+     * que trae la home y el EVENT_ID de la página, que es lo que BotGuard lee.
+     */
+    @JavascriptInterface
+    fun runPageChallenge() {
+        val boot = bootstrap ?: return
+        Log.d(TAG, "runPageChallenge() called (eventId=${boot.eventId}, binding=${boot.binding})")
+        scope.launch(exceptionHandler) {
+            val interpreter = boot.interpreterJavascript
+                ?: withContext(Dispatchers.IO) { downloadInterpreter(requireNotNull(boot.interpreterUrl)) }
+            val challengeJson = boot.challengeJson(interpreter)
+            val prelude = "window.yt = window.yt || {}; window.yt.config_ = window.yt.config_ || {}; " +
+                "window.yt.config_.EVENT_ID = ${JSONObject.quote(boot.eventId)};"
+            webView.evaluateJavascript(
+                """try {
+                    $prelude
+                    data = $challengeJson
+                    runBotGuard(data).then(function (result) {
+                        this.webPoSignalOutput = result.webPoSignalOutput
+                        $JS_INTERFACE.onRunBotguardResult(result.botguardResponse)
+                    }, function (error) {
+                        $JS_INTERFACE.onJsInitializationError(error + "\n" + error.stack)
+                    })
+                } catch (error) {
+                    $JS_INTERFACE.onJsInitializationError(error + "\n" + error.stack)
+                }""",
+                null
+            )
+        }
+    }
+
+    private fun downloadInterpreter(url: String): String {
+        val request = okhttp3.Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .build()
+        PlaybackHttpClient.client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw PoTokenException("BotGuard interpreter answered ${response.code}")
+            return response.body.string()
         }
     }
 
@@ -360,11 +405,11 @@ class PoTokenWebView private constructor(
         private const val GENERATE_TIMEOUT_MS = 10_000L
         private const val INIT_TIMEOUT_MS = 15_000L
 
-        suspend fun getNewPoTokenGenerator(context: Context): PoTokenWebView {
+        suspend fun getNewPoTokenGenerator(context: Context, bootstrap: PageBootstrap? = null): PoTokenWebView {
             return withTimeout(INIT_TIMEOUT_MS) {
                 withContext(Dispatchers.Main) {
                     suspendCancellableCoroutine { cont ->
-                        val potWv = PoTokenWebView(context, cont)
+                        val potWv = PoTokenWebView(context, cont, bootstrap)
                         cont.invokeOnCancellation {
                             runCatching { potWv.close() }
                         }

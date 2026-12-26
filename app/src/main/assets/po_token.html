@@ -1,112 +1,175 @@
 <!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-</head>
-<body>
-<script>
-var webPoSignalOutput = null;
-var integrityToken = null;
+<html lang="en"><head><title></title><script>
+    /**
+     * BotGuard client for generating poTokens.
+     * Ported from Flow (based on Metrolist) - see https://github.com/MetrolistGroup/Metrolist.
+     */
 
-function runBotGuard(challengeData) {
-    return new Promise(function(resolve, reject) {
-        try {
-            var program = challengeData.program;
-            var globalName = challengeData.globalName;
-            var interpreterJavascript = challengeData.interpreterJavascript;
+    // Global state for BotGuard
+    var bgVmFunctions = null;
+    var bgVm = null;
+    var bgProgram = null;
+    var poTokenMinter = null;  // Minter callback - created ONCE during init, reused for all tokens
 
-            if (interpreterJavascript && interpreterJavascript.privateDoNotAccessOrElseSafeScriptWrappedValue) {
-                eval(interpreterJavascript.privateDoNotAccessOrElseSafeScriptWrappedValue);
-            }
+    function loadBotGuard(challengeData) {
+      bgVm = window[challengeData.globalName];
+      bgProgram = challengeData.program;
+      bgVmFunctions = null;
 
-            if (interpreterJavascript && interpreterJavascript.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue) {
-                var script = document.createElement('script');
-                script.src = interpreterJavascript.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
-                script.onload = function() {
-                    executeBotGuard(program, globalName, challengeData, resolve, reject);
-                };
-                script.onerror = function() {
-                    reject(new Error('Failed to load interpreter script'));
-                };
-                document.head.appendChild(script);
-            } else {
-                executeBotGuard(program, globalName, challengeData, resolve, reject);
-            }
-        } catch (error) {
-            reject(error);
-        }
-    });
-}
+      if (!bgVm)
+        throw new Error('[BotGuardClient]: VM not found in the global object');
 
-function executeBotGuard(program, globalName, challengeData, resolve, reject) {
-    try {
-        var botguardCallback = function(result) {
-            resolve({
-                botguardResponse: result,
-                webPoSignalOutput: webPoSignalOutput
-            });
+      if (!bgVm.a)
+        throw new Error('[BotGuardClient]: Could not load program');
+
+      var vmFunctionsCallback = function (
+        asyncSnapshotFunction,
+        shutdownFunction,
+        passEventFunction,
+        checkCameraFunction
+      ) {
+        bgVmFunctions = {
+          asyncSnapshotFunction: asyncSnapshotFunction,
+          shutdownFunction: shutdownFunction,
+          passEventFunction: passEventFunction,
+          checkCameraFunction: checkCameraFunction
         };
+      };
 
-        var bg = new window[globalName](
-            {
-                program: program,
-                globalName: challengeData.globalName,
-                clientExperimentsStateBlob: challengeData.clientExperimentsStateBlob
-            },
-            {
-                vmFunctions: {
-                    burst: function() {},
-                    privateDoNotAccessOrElseSafeScriptWrappedValue: function() {}
-                }
-            },
-            function(response) {
-                botguardCallback(response);
-            }
-        );
+      try {
+        bgVm.a(bgProgram, vmFunctionsCallback, true, undefined, function () {/** no-op */ }, [ [], [] ]);
+      } catch (e) {
+        throw new Error('[BotGuardClient]: Failed to execute program: ' + e.message);
+      }
 
-        bg.invoke();
-    } catch (error) {
-        reject(error);
-    }
-}
-
-function createPoTokenMinter(signalOutput, integrityTokenData) {
-    return new Promise(function(resolve, reject) {
-        try {
-            webPoSignalOutput = signalOutput;
-            integrityToken = integrityTokenData;
-            resolve();
-        } catch (error) {
-            reject(error);
-        }
-    });
-}
-
-function obtainPoToken(identifier) {
-    return new Promise(function(resolve, reject) {
-        try {
-            if (!webPoSignalOutput) {
-                reject(new Error('webPoSignalOutput not initialized'));
-                return;
-            }
-
-            if (!integrityToken) {
-                reject(new Error('integrityToken not initialized'));
-                return;
-            }
-
-            var minter = new WebPoMinter(webPoSignalOutput, integrityToken);
-            minter.mint(identifier).then(function(poToken) {
-                resolve(poToken);
-            }).catch(function(error) {
-                reject(error);
+      return new Promise(function (resolve, reject) {
+        var attempts = 0;
+        var maxAttempts = 10000;
+        var checkInterval = setInterval(function () {
+          if (bgVmFunctions && bgVmFunctions.asyncSnapshotFunction) {
+            clearInterval(checkInterval);
+            resolve({
+              vmFunctions: bgVmFunctions,
+              vm: bgVm,
+              program: bgProgram
             });
-        } catch (error) {
-            reject(error);
+          } else if (attempts >= maxAttempts) {
+            clearInterval(checkInterval);
+            reject(new Error('[BotGuardClient]: Timeout waiting for asyncSnapshotFunction'));
+          }
+          attempts++;
+        }, 1);
+      });
+    }
+
+    function snapshot(botguard, args) {
+      return new Promise(function (resolve, reject) {
+        if (!botguard.vmFunctions || !botguard.vmFunctions.asyncSnapshotFunction) {
+          return reject(new Error('[BotGuardClient]: Async snapshot function not found'));
         }
-    });
-}
-</script>
-</body>
-</html>
+
+        try {
+          botguard.vmFunctions.asyncSnapshotFunction(
+            function (response) { resolve(response); },
+            [
+              args.contentBinding,
+              args.signedTimestamp,
+              args.webPoSignalOutput,
+              args.skipPrivacyBuffer
+            ]
+          );
+        } catch (e) {
+          reject(new Error('[BotGuardClient]: Snapshot failed: ' + e.message));
+        }
+      });
+    }
+
+    function runBotGuard(challengeData) {
+      var interpreterJavascript = challengeData.interpreterJavascript.privateDoNotAccessOrElseSafeScriptWrappedValue;
+
+      if (interpreterJavascript) {
+        new Function(interpreterJavascript)();
+      } else {
+        throw new Error('[BotGuardClient]: Could not load VM - no interpreter JavaScript');
+      }
+
+      var webPoSignalOutput = [];
+
+      return loadBotGuard({
+        globalName: challengeData.globalName,
+        program: challengeData.program
+      }).then(function (botguard) {
+        return snapshot(botguard, { webPoSignalOutput: webPoSignalOutput });
+      }).then(function (botguardResponse) {
+        return { webPoSignalOutput: webPoSignalOutput, botguardResponse: botguardResponse };
+      });
+    }
+
+    async function createPoTokenMinter(webPoSignalOutput, integrityToken) {
+      console.log('[createPoTokenMinter] ENTER - webPoSignalOutput type: ' + typeof webPoSignalOutput + ', length: ' + (webPoSignalOutput ? webPoSignalOutput.length : 'null'));
+
+      var getMinter = webPoSignalOutput[0];
+      if (!getMinter) {
+        throw new Error('PMD:Undefined - webPoSignalOutput[0] is not defined');
+      }
+
+      if (typeof getMinter !== 'function') {
+        throw new Error('PMD:NotFunction - webPoSignalOutput[0] is not a function, got: ' + typeof getMinter);
+      }
+
+      var mintCallback;
+      try {
+        var minterResult = getMinter(integrityToken);
+        if (minterResult && typeof minterResult.then === 'function') {
+          mintCallback = await minterResult;
+        } else {
+          mintCallback = minterResult;
+        }
+      } catch (e) {
+        throw new Error('GMC:Failed - getMinter() threw: ' + e.message);
+      }
+
+      if (!mintCallback) {
+        throw new Error('APF:Undefined - mintCallback is undefined');
+      }
+
+      if (typeof mintCallback !== 'function') {
+        throw new Error('APF:NotFunction - mintCallback is not a function, got: ' + typeof mintCallback);
+      }
+
+      poTokenMinter = mintCallback;
+      console.log('[createPoTokenMinter] SUCCESS - Minter created and stored globally');
+    }
+
+    async function obtainPoToken(identifier) {
+      if (!poTokenMinter) {
+        throw new Error('MNT:NotInit - poTokenMinter was not initialized. Call createPoTokenMinter first.');
+      }
+
+      var result;
+      try {
+        var mintResult = poTokenMinter(identifier);
+        if (mintResult && typeof mintResult.then === 'function') {
+          result = await mintResult;
+        } else {
+          result = mintResult;
+        }
+      } catch (e) {
+        throw new Error('MNT:Failed - mintCallback() threw: ' + e.message);
+      }
+
+      if (!result) {
+        throw new Error('YNJ:Undefined - mint result is undefined');
+      }
+
+      if (!(result instanceof Uint8Array)) {
+        throw new Error('ODM:Invalid - result is not Uint8Array, got: ' + Object.prototype.toString.call(result));
+      }
+
+      if (result.length === 0) {
+        throw new Error('ODM:Invalid - mint result is empty');
+      }
+
+      return result;
+    }
+</script></head><body></body></html>

@@ -260,7 +260,9 @@ fun ManageStoragePermissionPage(
     val context = LocalContext.current
     fun checkPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
+            // Android 11+ usa MediaStore para guardar las descargas; no hace falta
+            // el acceso a todos los archivos.
+            true
         } else {
             ContextCompat.checkSelfPermission(
                 context,
@@ -298,8 +300,8 @@ fun ManageStoragePermissionPage(
 
     PermissionPageContent(
         icon = Icons.Filled.CloudDownload,
-        title = "Carpeta FritoMusic",
-        description = "Permite guardar y organizar directamente tus canciones descargadas en la carpeta FritoMusic de tu almacenamiento principal.",
+        title = "Carpeta de descargas",
+        description = "Tus canciones descargadas se guardan en Music/FritoMusic dentro de tu almacenamiento. No hace falta ningún permiso extra.",
         buttonText = if (permissionGranted) "Continuar" else "Conceder Acceso a Almacenamiento",
         isGranted = permissionGranted,
         onRequest = {
@@ -430,9 +432,6 @@ fun BatteryOptimizationPermissionPage(
             } else {
                 hasRequested = true
                 val intents = listOf(
-                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:${context.packageName}")
-                    },
                     Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                         data = Uri.fromParts("package", context.packageName, null)

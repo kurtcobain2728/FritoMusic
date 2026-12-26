@@ -43,6 +43,9 @@
 
 # Clases opcionales excluidas (Rhino / JSSE / JVM desktop / jsoup re2j) referenciadas por Ktor, OkHttp, jsoup o NewPipeExtractor
 -dontwarn org.mozilla.javascript.**
+# Rhino (NewPipeExtractor): VMBridge se carga por reflexion (Class.forName)
+-keep class org.mozilla.javascript.VMBridge* { *; }
+-keep class org.mozilla.javascript.jdk18.** { *; }
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**

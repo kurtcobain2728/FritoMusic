@@ -333,7 +333,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    // Verificación automática silenciosa de actualizaciones en GitHub Releases (1 vez cada 12h)
+                    // Verificación silenciosa de actualizaciones en Play Store (1 vez cada 12h)
                     LaunchedEffect(Unit) {
                         if (com.frito.music.data.preferences.AppBehaviorPreferences.shouldRunAutoUpdateCheck(context)) {
                             com.frito.music.data.updater.AppUpdateManager.checkUpdate(context)
@@ -1245,7 +1245,7 @@ class MainActivity : ComponentActivity() {
                             },
                             text = {
                                 Text(
-                                    text = "Permite que Frito Music funcione sin restricciones de batería para que tus canciones sigan cambiando automáticamente incluso cuando apagues la pantalla.",
+                                    text = "Permite que Frito Music funcione sin restricciones de batería para que tus canciones sigan cambiando automáticamente incluso cuando apagues la pantalla.\n\nEs opcional: si preferís no hacerlo, la app funciona igual, pero Android podría cortar la reproducción en segundo plano en algunos teléfonos.",
                                     color = appColors.textSecondary,
                                     fontSize = 13.5.sp,
                                     lineHeight = 19.sp
@@ -1255,10 +1255,10 @@ class MainActivity : ComponentActivity() {
                                 androidx.compose.material3.Button(
                                     onClick = {
                                         val intents = listOf(
-                                            android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                            android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                                            android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                                                 data = Uri.parse("package:${context.packageName}")
-                                            },
-                                            android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                            }
                                         )
                                         for (intent in intents) {
                                             try {
@@ -1363,7 +1363,7 @@ class MainActivity : ComponentActivity() {
                             text = {
                                 Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        text = "Frito Music v${autoUpdateInfo.latestVersion} ya está disponible en GitHub Releases.",
+                                        text = "Frito Music v${autoUpdateInfo.latestVersion} ya está disponible en la Play Store.",
                                         color = Color(0xFF00E5FF),
                                         fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
                                         fontSize = 14.sp
@@ -1396,35 +1396,16 @@ class MainActivity : ComponentActivity() {
                             },
                             confirmButton = {
                                 androidx.compose.material3.Button(
-                                    enabled = !isAutoUpdateDownloading && !autoUpdateInfo.apkUrl.isNullOrBlank(),
                                     onClick = {
-                                        val apkUrl = autoUpdateInfo.apkUrl ?: return@Button
-                                        val fileName = autoUpdateInfo.apkName ?: "FritoMusic-v${autoUpdateInfo.latestVersion}.apk"
-                                        isAutoUpdateDownloading = true
-                                        autoUpdateProgress = 0f
-                                        activityScope.launch {
-                                            com.frito.music.data.updater.AppUpdateManager.downloadApk(context, apkUrl, fileName) { prog, _, _ ->
-                                                autoUpdateProgress = prog
-                                            }.onSuccess { file ->
-                                                isAutoUpdateDownloading = false
-                                                showAutoUpdateDialog = false
-                                                com.frito.music.data.updater.AppUpdateManager.installApk(context, file)
-                                            }.onFailure { err ->
-                                                isAutoUpdateDownloading = false
-                                                android.widget.Toast.makeText(
-                                                    context,
-                                                    "Error al descargar: ${err.localizedMessage ?: "revisa tu conexión"}",
-                                                    android.widget.Toast.LENGTH_LONG
-                                                ).show()
-                                            }
-                                        }
+                                        showAutoUpdateDialog = false
+                                        com.frito.music.data.updater.AppUpdateManager.openStorePage(context)
                                     },
                                     colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                                         containerColor = Color(0xFF00E5FF)
                                     )
                                 ) {
                                     Text(
-                                        text = if (isAutoUpdateDownloading) "Descargando..." else "Actualizar ahora",
+                                        text = "Actualizar en Play Store",
                                         color = Color.Black,
                                         fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
                                     )

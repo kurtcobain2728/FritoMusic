@@ -24,3 +24,7 @@ docs/
 signing.properties
 *.jks
 *.keystore
+
+# Carpetas de entrega/respaldo (nunca versionar)
+/entrega-play/
+/respaldo-firma/
