@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
@@ -99,7 +100,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Se marca cuando el contenido Compose ya dibujó su primer frame; el splash del
+    // sistema se mantiene hasta entonces para que no parpadee entre un splash y otro.
+    private val composeReady = java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // SplashScreen API: mantener el splash del sistema hasta que Compose esté listo.
+        val splashScreen = installSplashScreen()
+        splashScreen.setKeepOnScreenCondition { !composeReady.get() }
         // Edge-to-edge: dibuja bajo status/navigation bar. Los insets se manejan
         // con WindowInsets en Compose (ver padding de headers en pantallas).
         enableEdgeToEdge()
@@ -109,6 +117,13 @@ class MainActivity : ComponentActivity() {
         com.frito.music.data.ai.FritoAiManager.init(this)
 
         setContent {
+            // Avisar al splash del sistema recién cuando Compose ya dibujó su primer frame
+            // (con withFrameNanos), así el splash del sistema no se va antes de que se vea
+            // el splash animado y no hay parpadeo.
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+                androidx.compose.runtime.withFrameNanos { }
+                composeReady.set(true)
+            }
             var showOnboarding by remember { mutableStateOf(!hasCompletedOnboardingInitial) }
             val themeViewModel: ThemeViewModel = viewModel()
             val homeViewModel: HomeViewModel = viewModel()
@@ -128,6 +143,9 @@ class MainActivity : ComponentActivity() {
                 backgroundImageUri = backgroundImageUri,
                 isDark = isDark
             ) {
+                var showSplash by remember { mutableStateOf(savedInstanceState == null) }
+                val homeLoading by homeViewModel.isLoading.collectAsState()
+                Box(modifier = Modifier.fillMaxSize()) {
                 var showYouTubeLogin by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
                 var isAddingAnotherYouTubeAccount by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
                 var onboardingJumpToFinalTrigger by remember { mutableIntStateOf(0) }
@@ -1438,6 +1456,13 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     } // else (not showing YouTube Login)
+                }
+                    if (showSplash) {
+                        com.frito.music.ui.components.FritoSplash(
+                            ready = !homeLoading,
+                            onFinished = { showSplash = false }
+                        )
+                    }
                 }
             }
         }

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+: el splash del sistema usa el mismo fondo que el splash animado
+         y el logo escalado (ic_splash_logo) al mismo tamaño que el primer frame del
+         splash animado, para que la transición sea continua y no se vean dos splash. -->
+    <style name="Theme.FritoMusic" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#111423</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowSplashScreenBackground">#111423</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#111423</item>
+    </style>
+</resources>
